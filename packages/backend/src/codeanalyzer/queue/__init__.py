@@ -1,1 +1,0 @@
-"""Queue provider implementations."""
