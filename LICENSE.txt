@@ -1,0 +1,5 @@
+Copyright (c) Rohit Gurung, 2026. All Rights Reserved.
+
+This software and associated documentation files are proprietary and confidential.
+
+Permission is hereby granted strictly for temporary evaluation, research review, and testing purposes. You may not copy, modify, merge, publish, distribute, sublicense, sell, decompile, disassemble, or reverse-engineer this software binary or any portion thereof without explicit written permission from the copyright holder.

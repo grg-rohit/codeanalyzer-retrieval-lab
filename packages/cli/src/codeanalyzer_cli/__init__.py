@@ -1,1 +1,0 @@
-"""CodeAnalyzer CLI package."""

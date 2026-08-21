@@ -1,4 +1,0 @@
-app:
-  name: simple-repo
-  debug: false
-  port: 8080

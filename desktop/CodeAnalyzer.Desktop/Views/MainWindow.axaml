@@ -1,0 +1,75 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:webview="clr-namespace:Avalonia.Controls;assembly=Avalonia.Controls.WebView"
+        xmlns:vm="clr-namespace:CodeAnalyzer.Desktop.ViewModels"
+        mc:Ignorable="d" d:DesignWidth="1200" d:DesignHeight="750"
+        x:Class="CodeAnalyzer.Desktop.Views.MainWindow"
+        x:DataType="vm:MainWindowViewModel"
+        Title="CodeAnalyzer"
+        Width="1200" Height="750">
+
+    <Grid ColumnDefinitions="280,*,320">
+
+        <!-- ── Left pane: source selection + controls ── -->
+        <Border Grid.Column="0" Background="{DynamicResource SystemChromeMediumLowColor}" Padding="12">
+            <StackPanel Spacing="12">
+                <TextBlock Text="Source" FontWeight="Bold" FontSize="16" />
+
+                <StackPanel Spacing="6">
+                    <TextBlock Text="Scope" FontSize="12" Opacity="0.7" />
+                    <RadioButton Content="Files" GroupName="Scope" IsChecked="{Binding IsFilesScope}" />
+                    <RadioButton Content="Database" GroupName="Scope" IsChecked="{Binding IsDatabaseScope}" />
+                    <RadioButton Content="Files + Database" GroupName="Scope" IsChecked="{Binding IsCombinedScope}" />
+                </StackPanel>
+
+                <Button Content="Select Folder…" Command="{Binding SelectFolderCommand}" HorizontalAlignment="Stretch" />
+                <Button Content="Select File…" Command="{Binding SelectFileCommand}" HorizontalAlignment="Stretch" />
+
+                <TextBlock Text="{Binding SelectedPathDisplay}"
+                           TextWrapping="Wrap"
+                           FontSize="12"
+                           Opacity="0.7" />
+
+                <Button Content="Build Graph" Command="{Binding BuildGraphCommand}"
+                        HorizontalAlignment="Stretch" Margin="0,12,0,0" />
+
+                <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap" FontSize="12" />
+
+                <!-- Progress panel: streams graphify's stdout/stderr line by line while a build runs -->
+                <TextBox Text="{Binding ProgressLog}"
+                         IsVisible="{Binding IsBuilding}"
+                         IsReadOnly="True"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         FontFamily="Consolas,monospace"
+                         FontSize="10"
+                         Height="300"
+                         VerticalContentAlignment="Top" />
+            </StackPanel>
+        </Border>
+
+        <!-- ── Middle pane: graph view (Phase 3/5 wire this up) ── -->
+        <Grid Grid.Column="1">
+            <TextBlock Text="No graph has been built for this repository yet. Select a source and click Build Graph."
+                       IsVisible="{Binding !IsGraphVisible}"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       TextAlignment="Center" MaxWidth="300"
+                       Opacity="0.5" />
+            <webview:NativeWebView Source="{Binding GraphSource}" IsVisible="{Binding IsGraphVisible}" />
+        </Grid>
+
+        <!-- ── Right pane: chat (Phase 7/8 wire this up) ── -->
+        <Border Grid.Column="2" Background="{DynamicResource SystemChromeMediumLowColor}" Padding="12">
+            <StackPanel Spacing="12">
+                <TextBlock Text="Chat" FontWeight="Bold" FontSize="16" />
+                <TextBlock Text="Ask questions about the built graph."
+                           TextWrapping="Wrap" FontSize="12" Opacity="0.7" />
+                <TextBlock Text="(Not wired up yet — Phase 7/8)"
+                           FontSize="12" Opacity="0.5" FontStyle="Italic" />
+            </StackPanel>
+        </Border>
+
+    </Grid>
+</Window>

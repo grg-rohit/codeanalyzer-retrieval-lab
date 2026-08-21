@@ -1,172 +1,1888 @@
 # CodeAnalyzer — Architecture
 
-> Status: **design target** — nothing below is built yet except Graphify and Ollama
-> themselves, which already run standalone on this machine. The previous
-> Docker/FastAPI/Postgres/Neo4j platform is retired; see
-> [old-architecture.md](old-architecture.md) for what it was and why it was
-> replaced.
+> Status: **design target** — nothing below is built yet except Graphify and Ollama, which already run standalone on this machine.
+>
+> The previous Docker/FastAPI/Postgres/Neo4j platform is retired. See [old-architecture.md](old-architecture.md) for what it was and why it was replaced.
+>
+> The companion implementation sequence is documented in [phases.md](phases.md).
+
+---
 
 ## Overview
 
-CodeAnalyzer is now a **native desktop app** that lets you point at a local
-repository, see it as an explorable knowledge graph, and ask questions about
-it — with no server infrastructure to run or maintain.
+CodeAnalyzer is a **native, local-first desktop application** for Windows, macOS, and Linux.
 
-Two things it delegates to rather than reimplements:
+It lets a user:
 
-- **[Graphify](https://github.com/Graphify-Labs/graphify)** does the actual
-  codebase understanding: local tree-sitter AST parsing across ~40 languages,
-  cross-file relationship resolution, community detection, and an interactive
-  HTML graph — all as a plain CLI the desktop app shells out to.
-- **[Ollama](https://ollama.com)**, already installed natively on this
-  machine, serves local LLM inference over a plain HTTP API.
+* point at a local repository or supported database/schema source
+* build and explore a knowledge graph of that source
+* ask repository-aware questions through a local or hosted LLM
+* keep multiple persistent chat sessions per repository
+* reopen previously indexed repositories instantly after switching chats, restarting the app, or rebooting the machine
+* work without running Postgres, Neo4j, Qdrant, Redis, Docker, or an application server
 
-Neither needs Docker. Docker is only relevant again if a future need brings
-back something that genuinely benefits from containerization (a shared
-multi-user service, for instance) — not for anything in this design.
+The application is intentionally divided into four responsibilities:
+
+```text
+CodeAnalyzer Desktop
+    │
+    ├── source selection + application state
+    ├── Graphify orchestration + artifact caching
+    ├── graph/context retrieval
+    └── persistent LLM chat
+```
+
+Three external/persistence components support those responsibilities.
+
+### Graphify
+
+[Graphify](https://github.com/Graphify-Labs/graphify) performs the actual codebase understanding:
+
+* local tree-sitter AST parsing
+* cross-file relationship resolution
+* graph generation
+* community detection
+* graph querying
+* interactive HTML visualization
+
+CodeAnalyzer does **not** reimplement this graph pipeline.
+
+The desktop app invokes Graphify as a normal native subprocess and caches the resulting artifacts.
+
+### Ollama and hosted LLM providers
+
+[Ollama](https://ollama.com) provides local LLM inference over its HTTP API.
+
+The application may also support:
+
+* OpenRouter
+* Grok / xAI direct
+
+Provider-specific behavior is hidden behind a common application abstraction.
+
+### SQLite
+
+SQLite is CodeAnalyzer's local application database.
+
+It stores:
+
+* known repositories
+* repository index/snapshot metadata
+* chat sessions
+* chat messages
+* retrieval metadata
+* application settings
+* optional full-text indexes
+
+SQLite does **not** replace Graphify's graph files.
+
+Graphify artifacts remain ordinary files on disk.
+
+---
+
+## Design goals
+
+The architecture is built around these constraints.
+
+### Native filesystem access
+
+The application must be able to analyze any folder the user selects without preconfigured mounts, container volumes, or server-side filesystem restrictions.
+
+### Instant reopening
+
+Previously indexed repositories must not require another Graphify run merely because:
+
+* the app restarted
+* the laptop rebooted
+* the user switched repositories
+* the user switched chat sessions
+
+### Zero application-server infrastructure
+
+The normal desktop product should not require:
+
+* Docker
+* Postgres
+* Neo4j
+* Qdrant
+* Redis
+* FastAPI
+* another locally running CodeAnalyzer service
+
+Graphify and Ollama remain independent native tools rather than infrastructure owned by CodeAnalyzer.
+
+### Persistent local conversations
+
+Chats belong to repositories and survive application restarts.
+
+Old conversations must remain readable even if the underlying repository is later modified and re-indexed.
+
+### Offline-first operation
+
+With Graphify and Ollama installed, the core application must be usable completely offline.
+
+Hosted LLM providers are optional.
+
+### No unnecessary vector database
+
+Graph structure and lexical search should be used first.
+
+An embedding index is added only if retrieval evaluation demonstrates that semantic search materially improves real queries.
 
 ---
 
 ## Why the rewrite
 
-The original platform (Postgres, Neo4j, Qdrant, Redis, FastAPI, Next.js, all
-in Docker) hit the same wall repeatedly: **file access**. A process inside a
-container can only see host paths mounted in at container start, so
-"scan any repo the user points at" never worked cleanly — it needed either
-per-repo bind mounts (manual, not dynamic) or a broad-root mount (a real
-security/scope tradeoff). Every workaround made things worse before they got
-better.
+The original platform used:
 
-Separately, once a native CLI *was* built to work around that, it surfaced a
-second, unrelated problem: the platform's own graph-build pipeline stored
-relationship endpoints by parser-provided name (`"os"`, `"config.Settings"`)
-but keyed graph nodes by a hashed id — so every relationship ever built, in
-every backend (SQLite or Neo4j), was silently dangling. Fixed in
-`build_service.py`, but it's the kind of bug that erodes confidence in
-maintaining a bespoke graph pipeline at all.
+* Postgres
+* Neo4j
+* Qdrant
+* Redis
+* FastAPI
+* Next.js
+* Docker
 
-Graphify solves the same problem — turn a codebase into a browsable,
-queryable graph — without either issue: it runs as a normal native process
-(full filesystem access, no mounts), resolves relationships correctly out of
-the box, and auto-clusters graphs too large to render node-by-node (the
-custom pipeline's Mermaid export just failed past a few hundred nodes;
-Graphify aggregated a 5,247-node graph into 329 communities and rendered it
-in one file). Rebuilding and re-hardening that pipeline was not worth it next
-to a tool that already does it better.
+That architecture repeatedly ran into a fundamental problem: **host filesystem access**.
 
----
+A process inside a container only sees host paths explicitly mounted into that container.
 
-## Component diagram
+For a tool whose primary interaction is:
 
-```
-┌───────────────────────────────────────────────────────────────────────┐
-│  Local machine — no containers, no server processes to manage          │
-│                                                                        │
-│   ┌───────────────────────────────────────────────────────────────┐   │
-│   │  Desktop app (.NET)                                            │   │
-│   │                                                                │   │
-│   │   folder picker ──► shells out to `graphify extract` /        │   │
-│   │                      `graphify cluster-only`                  │   │
-│   │                                                                │   │
-│   │   WebView2 pane  ──► renders graphify-out/graph.html directly │   │
-│   │                                                                │   │
-│   │   chat panel     ──► reads graphify-out/graph.json for        │   │
-│   │                      context (or shells `graphify query`),    │   │
-│   │                      then calls Ollama for the answer         │   │
-│   └───────────────────────┬───────────────────────┬───────────────┘   │
-│                            │                       │                   │
-│                  subprocess│                       │ HTTP              │
-│                            ▼                       ▼                   │
-│                  ┌──────────────────┐   ┌───────────────────────┐    │
-│                  │  graphify (CLI)   │   │  Ollama (native)      │    │
-│                  │  native process,  │   │  localhost:11434       │    │
-│                  │  full file access │   │  local LLM inference   │    │
-│                  └──────────────────┘   └───────────────────────┘    │
-└───────────────────────────────────────────────────────────────────────┘
-```
+> "Select any repository on this computer and analyze it."
+
+that produces an awkward mismatch.
+
+Supporting arbitrary folders required either:
+
+* creating bind mounts for every repository
+* restarting/reconfiguring containers as repositories changed
+* mounting an excessively broad host directory into the container
+
+None of those are appropriate for a normal desktop file-selection experience.
+
+A native process has no such problem.
+
+The user chooses a folder and Graphify receives that exact path.
 
 ---
 
-## Data flow
+A second issue emerged independently in the previous custom graph pipeline.
 
+Relationship endpoints were stored using parser-provided names such as:
+
+```text
+os
+config.Settings
 ```
-user picks a folder in the desktop app
-      │
-      ▼
-graphify extract <path> --code-only     (or with docs/PDFs if wanted)
-      │  local tree-sitter AST parsing, cross-file resolution
-      │  writes graphify-out/graph.json
-      ▼
+
+while graph nodes were keyed using hashed identifiers.
+
+The resulting relationships were therefore dangling.
+
+That bug was fixed in `build_service.py`, but it demonstrated the maintenance burden of owning an entire parsing, graph-resolution, metadata, visualization, and retrieval stack.
+
+Graphify already solves the same higher-level problem:
+
+```text
+source code
+    ↓
+parsed symbols
+    ↓
+resolved relationships
+    ↓
+knowledge graph
+    ↓
+communities
+    ↓
+interactive visualization/query
+```
+
+It also handles graph sizes that the previous Mermaid export could not.
+
+For example, a graph containing thousands of nodes can be aggregated into communities and rendered as an interactive graph rather than failing because the visualization format cannot practically represent the full node set.
+
+The new design therefore delegates graph construction to Graphify rather than rebuilding and re-hardening a duplicate pipeline.
+
+---
+
+## High-level architecture
+
+```text
+┌──────────────────────────────────────────────────────────────────────────┐
+│                Local machine — Windows / macOS / Linux                  │
+│                                                                          │
+│   ┌──────────────────────────────────────────────────────────────────┐   │
+│   │                CodeAnalyzer Desktop (.NET / Avalonia)            │   │
+│   │                                                                  │   │
+│   │  Source UI        Graph UI           Chat UI       Settings      │   │
+│   │      │                │                  │              │         │   │
+│   │      │                │                  │              │         │   │
+│   │      ▼                │                  ▼              ▼         │   │
+│   │  Graphify          cached          Retrieval       Provider      │   │
+│   │  orchestration     graph.html      layer           config        │   │
+│   │      │                                   │                         │   │
+│   └──────┼───────────────────────────────────┼─────────────────────────┘   │
+│          │                                   │                             │
+│          │ subprocess                        │ HTTP                        │
+│          ▼                                   ▼                             │
+│   ┌──────────────────┐             ┌─────────────────────────┐             │
+│   │     Graphify     │             │      LLM provider       │             │
+│   │                  │             │                         │             │
+│   │ extract          │             │ Ollama / OpenRouter /   │             │
+│   │ cluster-only     │             │ xAI                     │             │
+│   │ query / update   │             └─────────────────────────┘             │
+│   └────────┬─────────┘                                                     │
+│            │                                                               │
+│            ▼                                                               │
+│   ┌──────────────────────┐      ┌─────────────────────────────────────┐    │
+│   │ Graphify artifact    │      │              SQLite                 │    │
+│   │ cache                │      │                                     │    │
+│   │                      │      │ repositories                        │    │
+│   │ graph.json           │      │ repository_snapshots                │    │
+│   │ graph.html           │      │ chat_sessions                       │    │
+│   │ GRAPH_REPORT.md      │      │ chat_messages                       │    │
+│   │                      │      │ app_settings                        │    │
+│   └──────────────────────┘      │ optional FTS indexes                │    │
+│                                 └─────────────────────────────────────┘    │
+│                                                                          │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Local application-data layout
+
+CodeAnalyzer owns a small application-data directory.
+
+Conceptually:
+
+```text
+CodeAnalyzer/
+├── codeanalyzer.db
+│
+├── repos/
+│   ├── <repository-id>/
+│   │   ├── <snapshot-id>/
+│   │   │   ├── graph.json
+│   │   │   ├── graph.html
+│   │   │   └── GRAPH_REPORT.md
+│   │   │
+│   │   └── <snapshot-id>/
+│   │       ├── graph.json
+│   │       ├── graph.html
+│   │       └── GRAPH_REPORT.md
+│   │
+│   └── <repository-id>/
+│       └── ...
+│
+└── logs/
+```
+
+The actual base directory must use the platform-appropriate application-data location rather than assuming one hard-coded Unix path.
+
+Examples conceptually include:
+
+```text
+Windows
+%LOCALAPPDATA%/CodeAnalyzer/
+
+macOS
+~/Library/Application Support/CodeAnalyzer/
+
+Linux
+$XDG_DATA_HOME/CodeAnalyzer/
+```
+
+Exact path selection should be handled through .NET/platform APIs.
+
+---
+
+## Why SQLite
+
+CodeAnalyzer is currently a:
+
+* single-user
+* local
+* desktop
+* offline-first
+
+application.
+
+SQLite fits that deployment model directly.
+
+It provides:
+
+* durable disk persistence
+* transactions
+* relational integrity
+* indexing
+* fast local reads
+* no network sockets
+* no service process
+* no user-managed credentials
+* no independent installation
+* no server lifecycle to supervise
+
+Using Postgres would reintroduce infrastructure without solving a current requirement.
+
+Postgres becomes appropriate only if CodeAnalyzer becomes a shared or remotely hosted product with requirements such as:
+
+* multiple concurrent users
+* centralized repository indexes
+* cloud synchronization
+* shared chat history
+* remote access
+* authentication/authorization
+* high concurrent write volume
+
+That would be a different architecture.
+
+---
+
+## SQLite responsibilities
+
+SQLite is the application's **metadata and conversation store**.
+
+It should not become a replacement graph database or binary artifact store.
+
+Primary responsibilities:
+
+```text
+SQLite
+├── repository identity
+├── index/snapshot history
+├── chat session history
+├── chat messages
+├── retrieval provenance
+├── non-secret settings
+└── optional FTS5 text search
+```
+
+---
+
+## Repository identity and snapshots
+
+A repository and an index of that repository are different things.
+
+Do not identify a repository using:
+
+```text
+hash(repo path + current git commit)
+```
+
+Doing so would make every commit appear to be an entirely different repository.
+
+Instead:
+
+```text
+repository
+    │
+    ├── snapshot A
+    ├── snapshot B
+    └── snapshot C
+```
+
+The repository receives a stable identifier.
+
+Each Graphify indexing operation produces a snapshot.
+
+Conceptual schema:
+
+```sql
+CREATE TABLE repositories (
+    id TEXT PRIMARY KEY,
+    repo_path TEXT NOT NULL UNIQUE,
+    name TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_opened_at TEXT
+);
+
+CREATE TABLE repository_snapshots (
+    id TEXT PRIMARY KEY,
+    repository_id TEXT NOT NULL,
+
+    git_commit TEXT,
+    content_fingerprint TEXT NOT NULL,
+
+    graph_json_path TEXT,
+    graph_html_path TEXT,
+    graph_report_path TEXT,
+
+    indexed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY(repository_id)
+        REFERENCES repositories(id)
+        ON DELETE CASCADE
+);
+```
+
+This distinction allows CodeAnalyzer to preserve historical chat context correctly.
+
+---
+
+## Snapshot invalidation
+
+Git commit alone is not sufficient to determine whether an index is current.
+
+For example:
+
+```text
+HEAD = abc123
+
+user modifies:
+    AuthService.cs
+    UserRepository.cs
+
+but does not commit
+```
+
+The commit hash has not changed, but the repository content has.
+
+The snapshot fingerprint therefore needs to account for relevant source state.
+
+Potential inputs include:
+
+```text
+Git HEAD
++
+working-tree state
++
+selected paths
++
+scope
++
+Graphify configuration
++
+Graphify version
++
+file metadata/hashes where necessary
+```
+
+The exact fingerprinting strategy can evolve.
+
+The important architectural rule is:
+
+> repository identity stays stable; index state is versioned separately.
+
+Where Graphify exposes a reliable incremental-update mechanism, CodeAnalyzer should prefer that instead of inventing a second change-tracking engine.
+
+---
+
+## Why Graphify artifacts remain files
+
+The primary Graphify artifacts should remain ordinary files:
+
+```text
+graph.json
+graph.html
+GRAPH_REPORT.md
+```
+
+SQLite stores their locations and metadata.
+
+It should not store the only copy of `graph.json` inside a large `TEXT` column.
+
+This keeps responsibilities clean.
+
+### `graph.json`
+
+Consumed by:
+
+* Graphify query operations
+* CodeAnalyzer's own lightweight graph/context retrieval
+* debugging/export
+* future retrieval experiments
+
+### `graph.html`
+
+Consumed directly by the Avalonia WebView.
+
+### `GRAPH_REPORT.md`
+
+Useful for:
+
+* summaries
+* diagnostics
+* community metadata
+* future chat context
+
+Keeping them as files also allows Graphify itself to continue working naturally against its own output format.
+
+---
+
+## Source selection
+
+The desktop application exposes native file/folder pickers.
+
+Supported scope modes:
+
+```text
+Files
+Database
+Files + Database
+```
+
+### Files
+
+A repository/folder or selected source file is passed to Graphify.
+
+Typical workflow:
+
+```bash
+graphify extract <path> --code-only
 graphify cluster-only <path>
-      │  community detection (Leiden), aggregates large graphs
-      │  writes graphify-out/graph.html + GRAPH_REPORT.md
-      ▼
-desktop app loads graph.html into WebView2 — done, no server round-trip
-      │
-      │  user types a question in the chat panel
-      ▼
-app pulls relevant nodes/context from graph.json
-(directly, or via `graphify query "<question>"`)
-      │
-      ▼
-app sends {question, retrieved context} to Ollama's /api/chat
-      │
-      ▼
-streamed answer shown in the chat panel
 ```
+
+The exact CLI invocation remains isolated inside the Graphify integration layer rather than scattered throughout ViewModels.
+
+### Database
+
+Database support depends on Graphify's actual supported integration surface.
+
+Potential inputs include:
+
+* local `.sql` schema files
+* supported live database introspection
+
+CodeAnalyzer must confirm Graphify's real CLI behavior before exposing specific database fields or options.
+
+### Files + Database
+
+Both sources should end up in a unified graph.
+
+If Graphify can ingest them in one operation, use that path.
+
+If Graphify requires separate graphs, use Graphify's supported graph-merge functionality rather than implementing a new graph merger inside CodeAnalyzer.
+
+---
+
+## Graphify integration layer
+
+The UI should not invoke `Process.Start()` directly from Views/ViewModels.
+
+Graphify should sit behind an application service abstraction.
+
+Conceptually:
+
+```text
+IGraphifyService
+
+CheckInstallationAsync()
+BuildGraphAsync(...)
+UpdateGraphAsync(...)
+QueryGraphAsync(...)
+GetVersionAsync()
+```
+
+The implementation owns:
+
+* command construction
+* executable discovery
+* subprocess lifecycle
+* stdout streaming
+* stderr streaming
+* cancellation
+* exit-code handling
+* output discovery
+* artifact copying
+* error translation
+
+This keeps Graphify-specific CLI behavior outside the UI layer.
+
+---
+
+## Graph build flow
+
+A first-time repository build looks like:
+
+```text
+user selects repository
+        │
+        ▼
+repository record created/found in SQLite
+        │
+        ▼
+calculate current source/index state
+        │
+        ▼
+Graphify extract
+        │
+        ▼
+Graphify clustering/community generation
+        │
+        ▼
+Graphify produces:
+    graph.json
+    graph.html
+    GRAPH_REPORT.md
+        │
+        ▼
+create snapshot ID
+        │
+        ▼
+copy/cache artifacts under:
+repos/<repository-id>/<snapshot-id>/
+        │
+        ▼
+write snapshot metadata to SQLite
+        │
+        ▼
+set snapshot as repository's current usable index
+        │
+        ▼
+load cached graph.html
+```
+
+---
+
+## Cached reopening flow
+
+After CodeAnalyzer or the machine has restarted:
+
+```text
+app starts
+    │
+    ▼
+open codeanalyzer.db
+    │
+    ▼
+load recent repositories
+    │
+    ▼
+user opens repository
+    │
+    ▼
+find most recent usable snapshot
+    │
+    ▼
+verify cached artifacts exist
+    │
+    ├── graph exists
+    │       │
+    │       ▼
+    │   load immediately
+    │
+    └── missing/corrupt
+            │
+            ▼
+        offer rebuild
+```
+
+There is no Graphify call simply because the app reopened.
+
+That is one of the central differences between:
+
+```text
+indexing a repository
+```
+
+and:
+
+```text
+opening a repository
+```
+
+---
+
+## Graph visualization
+
+The active snapshot's cached:
+
+```text
+graph.html
+```
+
+is rendered directly in:
+
+```text
+Avalonia.Controls.WebView
+```
+
+The original repository's `graphify-out/` directory is not required after CodeAnalyzer has copied the artifacts into its managed cache.
+
+UI states should distinguish:
+
+```text
+No index
+Indexing
+Indexed
+Modified since index
+Index failed
+Cached artifact missing
+```
+
+Actions should also be semantically distinct.
+
+### Open Graph
+
+Loads the existing cached HTML.
+
+No Graphify work.
+
+### Update Index
+
+Refreshes the index because source content changed.
+
+Prefer incremental Graphify functionality when supported.
+
+### Rebuild Index
+
+Forces full extraction/clustering.
+
+Used when:
+
+* cache is corrupted
+* Graphify configuration changed
+* user explicitly wants a complete rebuild
+
+---
+
+## Persistent chat model
+
+Chat sessions belong to repositories.
+
+They do not belong exclusively to one index snapshot.
+
+```text
+repository
+    │
+    ├── chat: Auth investigation
+    ├── chat: Database layer
+    └── chat: Refactoring questions
+```
+
+Individual messages may record which snapshot supplied context.
+
+Conceptual schema:
+
+```sql
+CREATE TABLE chat_sessions (
+    id TEXT PRIMARY KEY,
+    repository_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+
+    archived_at TEXT,
+
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY(repository_id)
+        REFERENCES repositories(id)
+        ON DELETE CASCADE
+);
+
+CREATE TABLE chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    session_id TEXT NOT NULL,
+    snapshot_id TEXT,
+
+    role TEXT NOT NULL
+        CHECK(role IN ('user', 'assistant', 'system')),
+
+    content TEXT NOT NULL,
+    retrieved_context_json TEXT,
+
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY(session_id)
+        REFERENCES chat_sessions(id)
+        ON DELETE CASCADE,
+
+    FOREIGN KEY(snapshot_id)
+        REFERENCES repository_snapshots(id)
+);
+```
+
+This makes historical conversations reproducible.
+
+Example:
+
+```text
+Monday
+repository snapshot = A
+question:
+"How does authentication work?"
+
+Tuesday
+user changes repository
+repository snapshot = B
+
+Wednesday
+user reopens Monday's chat
+```
+
+The Monday answer can still identify:
+
+```text
+retrieved using snapshot A
+```
+
+while a new Wednesday question uses:
+
+```text
+current snapshot B
+```
+
+---
+
+## Chat retrieval architecture
+
+CodeAnalyzer should not send the entire `graph.json` to an LLM.
+
+Instead:
+
+```text
+question
+    │
+    ▼
+retrieval
+    │
+    ▼
+small relevant context
+    │
+    ▼
+LLM
+```
+
+Initial retrieval should prioritize graph structure and deterministic search.
+
+Recommended initial stack:
+
+```text
+             user question
+                  │
+        ┌─────────┴─────────┐
+        │                   │
+        ▼                   ▼
+Graphify graph/query    SQLite FTS5
+structural context     lexical context
+        │                   │
+        └─────────┬─────────┘
+                  ▼
+             merge/rank
+                  │
+                  ▼
+             LLM provider
+```
+
+---
+
+## Graph retrieval
+
+For questions involving:
+
+* callers/callees
+* dependencies
+* inheritance
+* imports
+* module relationships
+* database relationships
+* execution paths
+
+Graphify's graph should be the primary source of truth.
+
+Examples:
+
+```text
+What calls ValidateToken()?
+```
+
+```text
+Trace the authentication flow from the HTTP endpoint to database access.
+```
+
+```text
+Which components depend on UserRepository?
+```
+
+These are graph problems rather than embedding problems.
+
+CodeAnalyzer can either:
+
+* invoke `graphify query` against the cached `graph.json`
+* inspect/traverse the graph JSON directly
+
+The implementation should compare both approaches and use whichever gives better-scoped, more reliable context.
+
+---
+
+## SQLite FTS5
+
+SQLite's full-text search can supplement graph retrieval.
+
+Useful searchable material may include:
+
+* filenames
+* symbol names
+* comments
+* Graphify summaries
+* Markdown/docs
+* community labels
+* previously extracted textual descriptions
+
+This helps with exact and lexical questions without adding another database.
+
+Example:
+
+```text
+Where is retry handling implemented?
+```
+
+may be resolved by:
+
+```text
+FTS hit on "retry"
++
+Graphify traversal around matching symbols
+```
+
+---
+
+## Embeddings and vector search
+
+Vector search is **not part of the core initial architecture**.
+
+That is deliberate.
+
+CodeAnalyzer already has:
+
+```text
+Graphify structural retrieval
++
+SQLite lexical retrieval
+```
+
+which should be evaluated before another persistence technology is introduced.
+
+Embeddings are most useful when the user describes a concept without knowing the repository's terminology.
+
+For example:
+
+```text
+Where is the code that handles users being unable to sign in?
+```
+
+The repository may use terms such as:
+
+```text
+AuthenticationFailure
+CredentialValidator
+LoginAttempt
+AccessDenied
+```
+
+Semantic retrieval could help bridge that vocabulary gap.
+
+It should therefore be introduced only after retrieval evaluation shows that this class of question is not handled sufficiently by Graphify + FTS5.
+
+---
+
+## Future semantic retrieval
+
+If semantic retrieval becomes justified, it should remain local and embedded if possible.
+
+Preferred architecture:
+
+```text
+                    question
+                       │
+         ┌─────────────┼─────────────┐
+         │             │             │
+         ▼             ▼             ▼
+      Graphify       FTS5        embeddings
+      structural     lexical       semantic
+         │             │             │
+         └─────────────┼─────────────┘
+                       ▼
+                 merge / rerank
+                       │
+                       ▼
+                      LLM
+```
+
+Potential local options can be evaluated at that time, such as:
+
+* SQLite vector extensions
+* an embedded local vector store
+
+A remote/networked vector service should not be introduced into the current desktop architecture without a concrete need.
+
+---
+
+## LLM provider abstraction
+
+The chat layer should not depend directly on Ollama-specific HTTP code.
+
+Conceptually:
+
+```text
+ILLMProvider
+    │
+    ├── OllamaProvider
+    ├── OpenRouterProvider
+    └── XaiProvider
+```
+
+Possible abstraction:
+
+```text
+TestConnectionAsync()
+GetModelsAsync()
+StreamChatAsync(...)
+```
+
+Provider-specific concerns remain behind implementations:
+
+```text
+URL format
+authentication headers
+streaming format
+model discovery
+error mapping
+```
+
+This keeps chat orchestration provider-neutral.
+
+---
+
+## Ollama
+
+Ollama is the default local provider.
+
+Typical local endpoint:
+
+```text
+http://localhost:11434
+```
+
+CodeAnalyzer communicates directly with the native Ollama service.
+
+The application does not:
+
+* run Ollama in Docker
+* proxy Ollama through FastAPI
+* duplicate Ollama's model management
+* require an internet connection for Ollama chat
+
+Connection testing can use the Ollama API before the first chat request.
+
+---
+
+## Hosted providers
+
+Optional hosted providers:
+
+```text
+OpenRouter
+xAI / Grok
+```
+
+Hosted requests follow the same retrieval path as Ollama.
+
+Only inference destination changes:
+
+```text
+question
++
+retrieved repository context
+        │
+        ▼
+provider abstraction
+        │
+        ├── Ollama
+        ├── OpenRouter
+        └── xAI
+```
+
+No provider receives repository content unless the user has explicitly selected that hosted provider for inference.
+
+---
+
+## Secret storage
+
+API keys are not stored in SQLite or plaintext configuration files.
+
+They belong in each operating system's secure credential store.
+
+Target behavior:
+
+```text
+Windows
+Credential Manager
+
+macOS
+Keychain
+
+Linux
+Secret Service / libsecret
+```
+
+SQLite may store references such as:
+
+```text
+active provider
+model
+endpoint
+credential identifier
+```
+
+but not the actual hosted-provider secret.
+
+A credential-store service abstraction should isolate OS-specific implementation details.
+
+---
+
+## Application settings
+
+Non-secret persistent settings can live in SQLite.
+
+Examples:
+
+```text
+active provider
+selected model
+last repository
+recent repositories
+last scope
+window/layout settings
+Graphify executable override
+Ollama base URL
+```
+
+Sensitive secrets remain outside SQLite.
+
+---
+
+## Community labeling
+
+Graphify's community labels should use the local Ollama instance where supported rather than falling back to an unavailable OpenAI configuration.
+
+Desired offline workflow:
+
+```bash
+graphify cluster-only <path> --backend ollama
+```
+
+This allows:
+
+```text
+Community 17
+```
+
+to become a useful semantic label rather than a placeholder, while preserving the offline/local architecture.
+
+The exact supported Graphify flags should be verified during implementation rather than hard-coded from assumptions.
+
+---
+
+## Database/schema analysis
+
+The UI exposes three conceptual scopes:
+
+```text
+Files
+Database
+Files + Database
+```
+
+Database support is still dependent on confirming Graphify's actual available interfaces.
+
+Possible Graphify capabilities include:
+
+* parsing local SQL schema files
+* live database introspection through optional extras
+* graph merging
+
+CodeAnalyzer should treat Graphify as the source of truth here.
+
+The application should not implement its own:
+
+* SQL parser
+* database schema crawler
+* relation inference engine
+
+unless Graphify fundamentally cannot provide the required capability.
+
+---
+
+## Data flow — first repository scan
+
+```text
+user selects repository
+        │
+        ▼
+CodeAnalyzer creates/finds repository in SQLite
+        │
+        ▼
+Graphify extracts source
+        │
+        ▼
+Graphify resolves graph relationships
+        │
+        ▼
+Graphify clusters graph
+        │
+        ▼
+graph.json
+graph.html
+GRAPH_REPORT.md
+        │
+        ▼
+CodeAnalyzer caches artifacts
+        │
+        ▼
+repository snapshot written to SQLite
+        │
+        ▼
+cached graph.html opened in WebView
+```
+
+---
+
+## Data flow — reopen after reboot
+
+```text
+CodeAnalyzer starts
+        │
+        ▼
+open SQLite
+        │
+        ▼
+load recent repositories/chats
+        │
+        ▼
+user selects repository
+        │
+        ▼
+load latest cached snapshot metadata
+        │
+        ▼
+open cached graph.html
+```
+
+Graphify is not invoked.
+
+Expected work is only:
+
+```text
+SQLite reads
++
+local file reads
+```
+
+---
+
+## Data flow — switch chat
+
+```text
+user selects another chat
+        │
+        ▼
+SELECT messages
+FROM chat_messages
+WHERE session_id = ...
+ORDER BY created_at
+        │
+        ▼
+render chat
+```
+
+No Graphify call.
+
+No LLM call.
+
+No repository re-index.
+
+---
+
+## Data flow — ask a new question
+
+```text
+user question
+        │
+        ▼
+find current repository snapshot
+        │
+        ▼
+read/query cached graph.json
+        │
+        ├── Graphify structural retrieval
+        │
+        └── optional FTS5 lexical retrieval
+        │
+        ▼
+build compact context
+        │
+        ▼
+persist user message
+        │
+        ▼
+send question + context to active LLM provider
+        │
+        ▼
+stream answer into UI
+        │
+        ▼
+persist assistant message
+        │
+        ▼
+record snapshot + retrieved context metadata
+```
+
+Again:
+
+> asking a question must not cause repository extraction.
+
+---
+
+## Data flow — repository changed
+
+```text
+repository indexed at snapshot A
+        │
+        ▼
+source files change
+        │
+        ▼
+CodeAnalyzer detects changed source state
+        │
+        ▼
+UI shows:
+"Modified since index"
+        │
+        ▼
+user chooses Update Index
+        │
+        ▼
+Graphify update/rebuild
+        │
+        ▼
+snapshot B
+        │
+        ▼
+future questions use B
+```
+
+Historical messages remain associated with A where applicable.
 
 ---
 
 ## Desktop app responsibilities
 
-- Native folder picker (no typed paths, no container mount problem)
-- Shell out to `graphify extract` / `graphify cluster-only`, stream their
-  progress output into the UI
-- Embed `graphify-out/graph.html` in a WebView2 control
-- A chat panel that retrieves context from `graphify-out/graph.json` and
-  calls Ollama's HTTP API (`POST /api/chat`, streaming) for answers
-- Packaged as a single self-contained `.exe`
-  (`dotnet publish -r win-x64 --self-contained`) — no separate runtime
-  install required
+The Avalonia application owns:
 
-Framework choice: .NET (WPF or WinForms — either is sufficient at this
-scope), chosen over Java specifically for WebView2's tight native
-integration, which is most of the value here (rendering Graphify's HTML
-output directly instead of rebuilding a graph visualization).
+### Source management
+
+* native folder picker
+* native file picker
+* recent repositories
+* Files / Database / Files + Database scope
+* repository identity
+* index-status UI
+
+### Graphify orchestration
+
+* executable discovery
+* version detection
+* process invocation
+* progress streaming
+* cancellation
+* error reporting
+* update/rebuild logic
+* artifact caching
+
+### Graph visualization
+
+* load cached `graph.html`
+* refresh after index update
+* graph empty/error states
+
+### Local persistence
+
+* initialize SQLite
+* database migrations
+* repository records
+* snapshot records
+* chat sessions
+* chat messages
+* settings
+* optional FTS indexes
+
+### Provider configuration
+
+* Ollama
+* OpenRouter
+* xAI
+* provider/model selection
+* connection testing
+* secure secret storage
+
+### Retrieval
+
+* Graphify graph querying
+* direct graph traversal if useful
+* FTS5 lexical retrieval where useful
+* merge/rank retrieved context
+* store retrieval provenance
+
+### Chat
+
+* create sessions
+* switch sessions
+* rename/delete sessions
+* stream responses
+* persist messages
+* load history instantly
+
+### Packaging
+
+Produce self-contained native builds such as:
+
+```text
+win-x64
+osx-x64
+osx-arm64
+linux-x64
+```
+
+Target machines do not need a separate .NET runtime installation.
+
+---
+
+## Avalonia
+
+Framework choice: **Avalonia UI**.
+
+Reasons:
+
+* C# / XAML
+* pure .NET application model
+* desktop-first
+* Windows support
+* macOS support
+* Linux support
+* no Electron runtime
+* no JavaScript frontend required
+* no Rust/Tauri stack required
+* avoids Windows-only WPF
+
+The graph pane uses:
+
+```text
+Avalonia.Controls.WebView
+```
+
+to display Graphify's interactive HTML artifact.
+
+The application should use Avalonia's modern storage-provider APIs for native folder/file selection rather than binding the design to Windows-specific dialog APIs.
+
+---
+
+## Application layering
+
+The desktop project should keep UI concerns separate from integrations.
+
+A target structure could resemble:
+
+```text
+desktop/
+├── CodeAnalyzer.Desktop/
+│   ├── Views/
+│   ├── ViewModels/
+│   ├── Models/
+│   │
+│   ├── Services/
+│   │   ├── Graphify/
+│   │   ├── Persistence/
+│   │   ├── Retrieval/
+│   │   ├── Providers/
+│   │   ├── Credentials/
+│   │   └── Repositories/
+│   │
+│   └── App.axaml
+│
+└── ...
+```
+
+Conceptually:
+
+```text
+Views
+   ↓
+ViewModels
+   ↓
+Application services
+   ↓
+Graphify / SQLite / HTTP / credential store
+```
+
+Views should not directly manage:
+
+* SQL
+* subprocesses
+* API keys
+* HTTP streaming
+* repository fingerprints
+
+---
+
+## Persistence reliability
+
+SQLite should be treated as real application state, not an incidental cache.
+
+Implementation should include:
+
+* schema versioning
+* migrations
+* transactions
+* foreign-key enforcement
+* safe concurrent read/write behavior
+* graceful handling of interrupted operations
+* database corruption/error reporting
+* WAL mode evaluation
+
+Graph generation should also be transactional from the application's perspective.
+
+Do not expose a new snapshot as valid until all required artifacts have been generated and cached successfully.
+
+Conceptually:
+
+```text
+build begins
+    ↓
+temporary snapshot/artifact location
+    ↓
+Graphify succeeds
+    ↓
+all expected files verified
+    ↓
+SQLite transaction
+    ↓
+snapshot committed
+```
+
+If Graphify fails, the previous valid snapshot remains usable.
+
+---
+
+## Error model
+
+Failures should be surfaced as application-level errors rather than raw process exceptions.
+
+Examples:
+
+```text
+GraphifyNotInstalled
+GraphifyVersionUnsupported
+GraphBuildFailed
+GraphArtifactMissing
+RepositoryUnavailable
+OllamaUnavailable
+ProviderAuthenticationFailed
+ProviderRateLimited
+DatabaseMigrationFailed
+CredentialStoreUnavailable
+```
+
+The UI can then provide useful guidance instead of generic stack traces.
+
+Detailed diagnostics may still be written to local logs.
 
 ---
 
 ## What's not part of this design
 
-Retired along with the old platform — not reused, not planned to come back
-unless a concrete need reappears:
+The following are intentionally excluded from the current desktop architecture.
 
-- FastAPI backend, REST API surface, SSE streaming
-- Next.js frontend
-- Postgres, Neo4j, Qdrant, Redis
-- Multi-tenant JWT auth, device-flow login, Row-Level Security
-- AES-256-GCM cloud sync
-- The custom tree-sitter parsers, metadata store, and graph-build pipeline
-  under `packages/backend/src/codeanalyzer/` (scanner, parsers, graph,
-  metadata, providers) and the `codeanalyzer` CLI/`packages/cli`
-- `docker-compose.yml` and everything it orchestrates
+### Application backend
 
-These still exist on disk and still work (as of the last session, including
-the dangling-edge fix) — they're just no longer the direction. See
-[old-architecture.md](old-architecture.md) for what they did.
+No:
+
+* FastAPI
+* CodeAnalyzer REST API
+* SSE backend
+* application HTTP server
+
+LLM streaming happens directly between the desktop process and the selected provider.
+
+### Web frontend
+
+No:
+
+* Next.js
+* browser-hosted CodeAnalyzer UI
+
+The UI is Avalonia.
+
+### Server databases
+
+No:
+
+* Postgres
+* Neo4j
+* FalkorDB
+* Qdrant
+* Redis
+
+SQLite is the application database.
+
+Graphify files are the graph artifacts.
+
+### Vector database
+
+No vector database is required initially.
+
+Initial retrieval is:
+
+```text
+Graphify
++
+SQLite FTS5 where useful
+```
+
+Semantic/vector retrieval is a measured future enhancement, not a baseline dependency.
+
+### Custom parsing pipeline
+
+Not reused:
+
+```text
+packages/backend/src/codeanalyzer/
+```
+
+including the retired:
+
+* scanner
+* custom tree-sitter parsers
+* graph builder
+* metadata system
+* old retrieval providers
+
+Graphify replaces those responsibilities.
+
+### Old CLI
+
+The retired:
+
+```text
+codeanalyzer
+packages/cli
+```
+
+is not part of the new desktop architecture.
+
+### Docker
+
+`docker-compose.yml` and the services it orchestrates remain historical/reference material only.
+
+### Multi-user infrastructure
+
+Not currently required:
+
+* JWT authentication
+* device-flow login
+* Row-Level Security
+* tenant isolation
+* cloud synchronization
+* centralized repository hosting
+* account management
+
+CodeAnalyzer is currently a single-user local desktop tool.
+
+---
+
+## When Postgres would return
+
+Postgres is not rejected permanently.
+
+It is simply inappropriate for the current deployment model.
+
+A future architecture might look like:
+
+```text
+Alice ─┐
+Bob ───┼── CodeAnalyzer Server ── PostgreSQL + pgvector
+Jane ──┘
+```
+
+That becomes reasonable if the requirements change to:
+
+* teams
+* shared indexes
+* remote access
+* synchronization
+* centralized persistence
+* concurrent users
+* server-side retrieval
+
+At that point:
+
+```text
+PostgreSQL + pgvector
+```
+
+would likely be preferable to restoring separate Postgres + Qdrant infrastructure unless a concrete scale requirement justified a dedicated vector service.
+
+That future server architecture should not influence the simplicity of the current desktop architecture.
 
 ---
 
 ## Open questions
 
-- Exact desktop UI framework: plain WPF vs. a lighter WinForms shell —
-  not yet decided, doesn't block starting.
-- Whether Graphify's `neo4j`/`falkordb` push extras are ever worth enabling
-  (probably not — the point of this redesign is to not run a graph database).
-- Whether to keep Qdrant around for anything now that Graphify's own graph
-  traversal covers most of what vector search was for — leaning no.
-- Community labeling currently falls back to placeholder names
-  (`Community 1`, `Community 2`, …) because it defaults to an OpenAI backend
-  that isn't configured. Worth pointing it at the native Ollama instance
-  instead (`graphify cluster-only . --backend ollama`) so labeling works
-  fully offline too.
+### Graphify database integration
+
+Confirm the exact supported Graphify behavior for:
+
+* SQL schema-file parsing
+* PostgreSQL introspection
+* database extras
+* graph merging
+
+The UI should be built from confirmed Graphify capabilities rather than assumptions.
+
+### Graph query strategy
+
+Determine whether chat retrieval works better through:
+
+```text
+graphify query
+```
+
+or direct traversal/search of:
+
+```text
+graph.json
+```
+
+A hybrid may ultimately be best.
+
+### Community labeling
+
+Confirm and use Graphify's Ollama backend for offline community labels where supported.
+
+The goal is to avoid placeholder names such as:
+
+```text
+Community 1
+Community 2
+```
+
+without introducing an OpenAI dependency.
+
+### FTS scope
+
+Determine which textual data gives the highest value when indexed with SQLite FTS5:
+
+* symbols
+* docs
+* comments
+* Graphify reports
+* community summaries
+* filenames
+
+### Embeddings
+
+Evaluate semantic retrieval only after Graphify + FTS5 has been tested against a real question set.
+
+If embeddings become necessary, prefer an embedded/local solution.
+
+### Cache retention
+
+Determine policy for old repository snapshots.
+
+Possible choices:
+
+* keep all
+* keep last N
+* keep snapshots referenced by chats
+* automatically prune unreferenced old snapshots
+
+Snapshots referenced by historical chat messages should not be silently removed without considering reproducibility.
+
+---
+
+## Target architecture
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│                       CodeAnalyzer Desktop                           │
+│                       Avalonia / .NET                                │
+│                                                                      │
+│   ┌─────────────┐     ┌─────────────┐     ┌────────────────────┐    │
+│   │ Source      │     │ Graph       │     │ Persistent Chat    │    │
+│   │ Selection   │     │ Viewer      │     │                    │    │
+│   └──────┬──────┘     └──────▲──────┘     └─────────┬──────────┘    │
+│          │                   │                      │               │
+│          ▼                   │                      ▼               │
+│   ┌─────────────┐            │             ┌───────────────────┐   │
+│   │ Graphify    │            │             │ Retrieval Layer   │   │
+│   │ Service     │            │             │                   │   │
+│   └──────┬──────┘            │             │ Graphify + FTS5   │   │
+│          │                   │             └─────────┬─────────┘   │
+│          ▼                   │                       │             │
+│   Graphify CLI               │                       ▼             │
+│          │                   │               Provider Abstraction │
+│          ▼                   │                  │      │      │    │
+│   ┌─────────────────────┐    │                  ▼      ▼      ▼    │
+│   │ Cached artifacts    │────┘              Ollama OpenRouter xAI │
+│   │                     │                                       │
+│   │ graph.json          │                                       │
+│   │ graph.html          │                                       │
+│   │ GRAPH_REPORT.md     │                                       │
+│   └─────────────────────┘                                       │
+│                                                                  │
+│   ┌──────────────────────────────────────────────────────────┐   │
+│   │                       SQLite                             │   │
+│   │                                                          │   │
+│   │ repositories                                             │   │
+│   │ repository_snapshots                                     │   │
+│   │ chat_sessions                                            │   │
+│   │ chat_messages                                            │   │
+│   │ app_settings                                             │   │
+│   │ optional FTS5                                            │   │
+│   └──────────────────────────────────────────────────────────┘   │
+│                                                                  │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Architectural summary
+
+The core system is intentionally small:
+
+```text
+Avalonia
++
+SQLite
++
+Graphify artifacts
++
+Graphify CLI
++
+LLM provider
+```
+
+SQLite handles **persistent application state**.
+
+Graphify handles **code understanding and graph construction**.
+
+Graphify files handle **cached graph artifacts**.
+
+SQLite FTS5 can handle **lexical retrieval**.
+
+Ollama or an optional hosted provider handles **LLM inference**.
+
+The application does not re-run Graphify merely because the user switches chats or restarts the machine.
+
+It does not require a server database.
+
+It does not require a graph database.
+
+It does not require a vector database before one has proven necessary.
+
+The resulting design remains:
+
+**native, local-first, persistent, offline-capable, cross-platform, single-user, and free of unnecessary infrastructure.**
