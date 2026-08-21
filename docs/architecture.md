@@ -513,47 +513,176 @@ Keeping them as files also allows Graphify itself to continue working naturally 
 
 ## Source selection
 
-The desktop application exposes native file/folder pickers.
-
-Supported scope modes:
+Confirmed against Graphify 0.9.48 directly (not assumed): `graphify extract`
+always operates on a repository folder — there is no mode where Graphify
+analyzes a database with no folder involved. A database is therefore
+modeled as **an optional additional input attached to a repository build**,
+not a parallel analysis mode:
 
 ```text
-Files
-Database
-Files + Database
+Repository (required)
+    │
+    ├── source code           (the folder itself)
+    │
+    └── database (optional)
+          ├── SQL schema file, or
+          └── PostgreSQL connection
 ```
 
-### Files
+Earlier drafts of this document described three exclusive scopes
+("Files" / "Database" / "Files + Database"). That was replaced once
+building against it confirmed Graphify has no folder-free database mode —
+a three-way exclusive choice would have misrepresented what the tool
+actually does.
 
-A repository/folder or selected source file is passed to Graphify.
+### Repository (primary, always required)
 
-Typical workflow:
+A folder, selected via Avalonia's native folder picker.
 
 ```bash
 graphify extract <path> --code-only
 graphify cluster-only <path>
 ```
 
-The exact CLI invocation remains isolated inside the Graphify integration layer rather than scattered throughout ViewModels.
+### Database (optional, attached to the same build)
 
-### Database
+Two ways to attach a database, confirmed by direct testing against a real
+Postgres instance and a real `.sql` file — not from documentation alone:
 
-Database support depends on Graphify's actual supported integration surface.
+**PostgreSQL connection** — `--postgres <DSN>` is a flag on the *same*
+`extract` call as the folder, not a separate command:
 
-Potential inputs include:
+```bash
+graphify extract <path> --code-only --postgres "postgresql://user:pass@host:5432/db"
+```
 
-* local `.sql` schema files
-* supported live database introspection
+One call, one graph — no merge step needed. Verified: extracting a small
+C# folder plus a live Postgres DB (2 tables, 1 FK) produced exactly
+13 code nodes + 3 database nodes = 16 total in a single `graph.json`.
 
-CodeAnalyzer must confirm Graphify's real CLI behavior before exposing specific database fields or options.
+Requires **both** the `postgres` and `sql` extras installed
+(`uv tool install "graphifyy[postgres,sql]"`) — Graphify silently returns
+zero nodes with no error message if only `postgres` is installed (a real
+bug in Graphify itself: `extract_sql()`'s `ImportError` path returns an
+empty result with an `error` field the CLI never prints). CodeAnalyzer's
+`GraphifyService` cannot detect this case from the outside — it looks
+identical to "the database has no tables." Worth a first-run prerequisite
+check in Phase 10 if this keeps surprising people.
 
-### Files + Database
+**SQL schema file** — if the file is already inside the selected
+repository folder, nothing special is needed: normal folder scanning picks
+up `.sql` files automatically via the same `sql` extra (verified: a
+standalone `.sql` file with 2 tables + 1 FK, scanned normally, produced
+exactly 3 nodes/3 edges with no flags). Only a schema file **outside** the
+repository folder needs extra work: extract it separately into a temp
+staging directory, then combine with `graphify merge-graphs`:
 
-Both sources should end up in a unified graph.
+```bash
+graphify extract <path> --code-only
+graphify extract <temp-dir-with-just-the-schema-file> --code-only --force
+graphify merge-graphs <path>/graphify-out/graph.json <temp-dir>/graphify-out/graph.json --out <path>/graphify-out/graph.json
+graphify cluster-only <path>   # regenerates graph.html/report from the merged graph.json
+```
 
-If Graphify can ingest them in one operation, use that path.
+Verified end-to-end: an external schema file (`products`/`reviews` tables)
+merged into a code-only graph correctly produced a combined `graph.json`
+containing both table names.
 
-If Graphify requires separate graphs, use Graphify's supported graph-merge functionality rather than implementing a new graph merger inside CodeAnalyzer.
+The exact CLI invocation stays isolated inside `IGraphifyService`/
+`GraphifyService`, never scattered through Views/ViewModels. A DSN carries
+a password — `GraphifyService` masks it before any progress line reaches
+the UI-visible log, and it is never persisted to SQLite (see
+[Secret storage](#secret-storage): no secure credential store exists yet,
+so a Postgres connection string is re-entered each session until Phase 6).
+
+---
+
+## Runtime dependencies
+
+CodeAnalyzer owns:
+
+```text
+desktop UI
+SQLite database
+repository management
+Graphify orchestration layer
+retrieval layer
+LLM provider abstraction
+```
+
+External runtime dependencies — never bundled, embedded, or run through
+Docker:
+
+```text
+Graphify
+    required for graph extraction
+    invoked as a subprocess
+    produces graph artifacts (graph.json / graph.html / GRAPH_REPORT.md)
+
+Ollama
+    optional local inference provider
+    accessed through its HTTP API (localhost:11434)
+    manages its own models independently
+```
+
+Ollama specifically is never bundled: models are large (multiple GB per
+model), GPU acceleration is machine-specific, and Ollama already owns
+model lifecycle management well. CodeAnalyzer is an HTTP client to
+whatever Ollama instance the user already has running — the same
+relationship it has with OpenRouter or xAI, just pointed at
+`localhost` instead of a hosted endpoint.
+
+The distinction that matters: the product *experience* is one integrated
+flow (install → setup wizard → analyze → chat), but the *components*
+stay strictly separated — CodeAnalyzer never assumes ownership of
+Graphify's or Ollama's lifecycle, only detects, guides, and talks to them.
+
+```text
+CodeAnalyzer
+      │
+      ├── Graphify CLI      (subprocess)
+      ├── Ollama HTTP API   (localhost:11434)
+      └── SQLite            (local file)
+```
+
+### `IDependencyService`
+
+Detects what's actually available before the application assumes it can
+use Graphify or Ollama — surfaced through a first-run setup wizard
+(Phase 6) rather than failing opaquely the first time a build or chat is
+attempted.
+
+```text
+IDependencyService
+
+CheckGraphifyAsync() -> DependencyStatus
+CheckOllamaAsync() -> DependencyStatus
+CheckModelsAsync() -> DependencyStatus
+RunSetupDiagnosticsAsync() -> runs all three together
+```
+
+```text
+DependencyStatus
+{
+    Name,
+    Installed,
+    Version,
+    Location,
+    ErrorMessage
+}
+```
+
+`CheckGraphifyAsync` delegates to `IGraphifyService` rather than
+duplicating detection logic — it's the same
+`CheckInstallationAsync`/`GetVersionAsync` calls `IGraphifyService`
+already exposes. `CheckOllamaAsync` and `CheckModelsAsync` are new: a
+`GET /api/tags` call against `localhost:11434`, reachability and the
+presence of at least one model respectively.
+
+Graphify's executable path is configurable — not everyone has it on
+PATH, and a desktop app should never tell a user to manually edit PATH.
+An optional `graphify_path` app setting overrides the default `"graphify"`
+PATH-resolved command.
 
 ---
 
@@ -687,54 +816,69 @@ opening a repository
 
 ## Graph visualization
 
-The active snapshot's cached:
+Implemented (Phase 5). The active snapshot's cached `graph.html` is
+rendered directly in `Avalonia.Controls.WebView`. The original
+repository's `graphify-out/` directory is not required to still exist —
+verified: deleting it and calling Update Index reconstructs it from the
+cached `graph.json` first, producing an identical result to when it was
+never touched.
+
+`RepositoryIndexState` (`Models/RepositoryIndexState.cs`):
 
 ```text
-graph.html
-```
-
-is rendered directly in:
-
-```text
-Avalonia.Controls.WebView
-```
-
-The original repository's `graphify-out/` directory is not required after CodeAnalyzer has copied the artifacts into its managed cache.
-
-UI states should distinguish:
-
-```text
-No index
+NotIndexed
 Indexing
 Indexed
-Modified since index
-Index failed
-Cached artifact missing
+ModifiedSinceIndex
+IndexUnavailable
+IndexFailed
 ```
 
-Actions should also be semantically distinct.
+Computed in `MainWindowViewModel.ComputeIndexState`, called whenever a
+repository is selected/reopened — never as a side effect of a Graphify
+call.
 
 ### Open Graph
 
-Loads the existing cached HTML.
-
-No Graphify work.
+`OpenGraphCommand`. Loads the existing cached `graph.html`. No Graphify
+work — verified by construction, the command has no path to
+`IGraphifyService`.
 
 ### Update Index
 
-Refreshes the index because source content changed.
-
-Prefer incremental Graphify functionality when supported.
+`UpdateIndexCommand`, via `IGraphifyService.UpdateGraphAsync`, which wraps
+Graphify's own `graphify update <path>` — its genuinely incremental
+re-extraction (confirmed directly: a one-function code change was
+detected and added without a full re-extraction). Refreshes code only; a
+database input attached to the snapshot (Postgres or an external schema
+file) is carried forward unchanged rather than re-fetched — Rebuild Index
+is what refreshes those.
 
 ### Rebuild Index
 
-Forces full extraction/clustering.
+Same underlying operation as the first-ever `Build Graph` — a full
+`extract` + `cluster-only`, ignoring whatever's already in
+`graphify-out/`. One command in the implementation
+(`BuildGraphCommand`); only the button label changes between "Build
+Graph" (`NotIndexed`) and "Rebuild Index" (anything else), since it's the
+identical operation either way.
 
 Used when:
 
-* cache is corrupted
-* Graphify configuration changed
+* cache is corrupted (`IndexUnavailable`)
+* a database input needs refreshing (Update Index won't touch it)
 * user explicitly wants a complete rebuild
+
+### Known gap: non-Git staleness detection
+
+`ModifiedSinceIndex` detection is fully implemented for Git repositories
+(HEAD change or a dirty working tree via `git status --porcelain`) but
+**not** for non-Git folders — there's no cheap way to detect source
+changes without walking/hashing the tree, which this phase didn't scope
+in. A non-Git folder's existing snapshot is trusted as current until the
+user manually chooses Update or Rebuild. Documented here deliberately, not
+silently missing — matches this document's own "exact fingerprint
+implementation can evolve later" allowance under Snapshot invalidation.
 
 ---
 
@@ -846,6 +990,20 @@ small relevant context
 LLM
 ```
 
+**Verified (Phase 8):** `ChatViewModel.SendAsync` implements this pipeline end-to-end — retrieve via
+`graphify query` against the active snapshot's cached `graph.json`, build a grounded system prompt
+(repository name, active snapshot id, retrieved context, an instruction not to answer beyond it),
+call the active `ILLMProvider.StreamChatAsync` (read fresh from `app_settings`/`ICredentialStore` on
+every send, so a Settings change applies to the next message), stream chunks into a live
+`ChatMessageRecord.Content` (made an `ObservableObject` property for this reason — see
+`ChatMessageRecord.cs`), then persist the finished message with `retrieved_context_json`. A
+provider/network failure removes the in-progress draft and persists a visible error reply instead —
+confirmed via a real harness run: chat history stayed exactly 1 user+assistant pair per turn, in
+order, after both a "no provider configured" case and a real connection failure to an unreachable
+Ollama. **Known gap:** no Ollama install was reachable on the development machine, and hosted-provider
+credits weren't spent for this — so `StreamChatAsync` producing real streamed tokens into the UI
+(as opposed to the request being built and sent correctly) has not been observed against a live model.
+
 Initial retrieval should prioritize graph structure and deterministic search.
 
 Recommended initial stack:
@@ -906,6 +1064,16 @@ CodeAnalyzer can either:
 
 The implementation should compare both approaches and use whichever gives better-scoped, more reliable context.
 
+**Verified (Phase 8):** ran `graphify query "<question>" --graph <cached graph.json>` against a real
+345-node/620-edge graph of this repository's own desktop project. A single call returned a
+37-node/56-edge BFS slice (community-aware, budget-limited to ~2000 tokens by default) as plain
+`NODE .../EDGE ...` text with file/line provenance for every node — already ranked and scoped, with
+no client-side ranking or traversal code required. Chose `graphify query` over direct `graph.json`
+traversal: reimplementing Graphify's own BFS + community-aware relevance scoring client-side would
+duplicate real logic for no benefit. `IGraphifyService.QueryAsync` wraps this call (see
+`GraphifyService.cs`); a missing/never-indexed snapshot or a failed query falls back to answering
+without repository context rather than blocking the chat message.
+
 ---
 
 ## SQLite FTS5
@@ -937,6 +1105,32 @@ FTS hit on "retry"
 +
 Graphify traversal around matching symbols
 ```
+
+**Implemented (Phase 9), reversing the Phase 8 deferral:** Phase 8's one test question happened to use
+identifier-adjacent phrasing, so no gap showed up. Phase 9's evaluation set included conceptual
+questions with no matching identifier at all (e.g. "where does the code stop a bad API key from being
+accepted?" — the answer is a `return` statement's string literal and a `BadKey` constant; Graphify
+extracts types/methods/imports as graph nodes, never a constant's string *value*). Verified: for that
+question `graphify query` found **zero** relevant start nodes — not a ranking miss, the graph
+genuinely has no node to start a traversal from. A raw-source-content FTS5 index (`source_text_index`,
+one row per source file, `snippet()`/`rank` at query time) found the exact line
+(`OpenAiCompatibleProvider.cs`, the `ProviderErrorCodes.BadKey` rejection) directly. `ISourceTextIndexRepository`
+(`SqliteSourceTextIndexRepository`) implements this: `ReplaceForSnapshotAsync` re-walks and re-indexes
+a snapshot's source tree (extension allowlist, excluded build/vendor directories, a 512KB per-file cap
+and 5000-file cap — deliberately simple, revisit only if a real repository hits them) after every
+Build/Rebuild/Update; `SearchAsync` builds an FTS5 `MATCH` query from the question's word tokens
+(OR-joined, each quoted so a token colliding with an FTS5 keyword like `NOT` is still treated as
+literal text) and returns ranked snippets. `ChatViewModel.SendAsync` merges this with `graphify query`'s
+structural context into one prompt context block, and persists both sources separately in
+`retrieved_context_json`.
+
+**Known limitation, also verified for real:** lexical ranking is not always reliable when many files
+share similar vocabulary — for the same "bad API key" question, `OpenAiCompatibleProvider.cs` ranked
+8th (still present, just buried) at the original phrasing, and dropped out of the top 8 entirely under
+a rephrasing ("reject an invalid credential") that used different words for the same concept. This is
+real, reproducible evidence for the vocabulary-gap category architecture.md's "Embeddings and vector
+search" section describes — see that section for the resulting decision on whether to add semantic
+retrieval.
 
 ---
 
@@ -976,6 +1170,16 @@ AccessDenied
 Semantic retrieval could help bridge that vocabulary gap.
 
 It should therefore be introduced only after retrieval evaluation shows that this class of question is not handled sufficiently by Graphify + FTS5.
+
+**Verified (Phase 9):** ran the evaluation set phases.md's Phase 9 calls for. Graphify + FTS5 (see
+"SQLite FTS5" above) handled most of it well, but produced one clear, reproducible miss of exactly
+this kind: asking "where does the code stop a bad API key from being accepted?" ranked the actual
+answer 8th (out of vocabulary-overlap noise from other credential/API-key files), and a same-meaning
+rephrase ("reject an invalid credential") dropped it out of the top 8 entirely — both BM25 ranking
+failures, not retrieval failures (the answer was indexed; the ranker just couldn't tell "reject" and
+"stop... from being accepted" were the same request). This is real evidence for the vocabulary-gap
+case described above, not hypothetical. See phases.md's Phase 9 section for the resulting decision on
+whether/how to add semantic retrieval given this finding.
 
 ---
 
@@ -1375,12 +1579,19 @@ The Avalonia application owns:
 
 ### Source management
 
-* native folder picker
-* native file picker
+* native folder picker (the repository — always required)
+* optional database input attached to the same build (SQL schema file
+  picker, or a PostgreSQL connection field)
 * recent repositories
-* Files / Database / Files + Database scope
 * repository identity
 * index-status UI
+
+### Dependency setup
+
+* `IDependencyService` — Graphify/Ollama/model detection
+* first-run setup wizard, skipped entirely once everything checks out
+* "Check Again" re-verification after the user installs something
+* configurable Graphify executable path (never "edit your PATH")
 
 ### Graphify orchestration
 
@@ -1448,6 +1659,12 @@ linux-x64
 ```
 
 Target machines do not need a separate .NET runtime installation.
+
+The installer packages the CodeAnalyzer executable, the Avalonia runtime
+files, and application resources. It does **not** package Ollama's
+runtime, Ollama's models, or Graphify's source/executable — those are
+external tools the setup wizard detects and guides the user to install,
+never things CodeAnalyzer bundles or owns the lifecycle of.
 
 ---
 

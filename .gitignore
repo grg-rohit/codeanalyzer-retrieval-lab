@@ -16,11 +16,18 @@ desktop/**/obj/
 *.sqlite3
 
 # ── Graphify ───────────────────────────────────────────────────────────────────
-graphify/
+# /graphify is a reference clone of the Graphify tool's own repo, kept at the
+# repo root for reading its source/docs — anchored so this doesn't also match
+# desktop/CodeAnalyzer.Desktop/Services/Graphify/ (our own integration code,
+# which was silently untracked by the unanchored pattern until this fix).
+/graphify/
 graphify-out/
 
 # ── Claude Code runtime state (session locks, etc.) ───────────────────────────
 .claude/
+
+# ── Local-only planning docs (kept on disk, not pushed) ───────────────────────
+docs/phases.md
 
 # ── Editors / OS ───────────────────────────────────────────────────────────
 .vscode/

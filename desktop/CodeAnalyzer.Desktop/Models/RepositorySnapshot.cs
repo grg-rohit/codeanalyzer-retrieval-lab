@@ -17,6 +17,12 @@ public sealed class RepositorySnapshot
 
     public required string ContentFingerprint { get; init; }
 
+    /// <summary>
+    /// Non-secret description of the database input, if any — e.g. "none",
+    /// "sqlfile:schema.sql", or "postgres:host/dbname". Never a credential.
+    /// </summary>
+    public required string DatabaseDescriptor { get; init; }
+
     public string? GraphJsonPath { get; init; }
 
     public string? GraphHtmlPath { get; init; }
