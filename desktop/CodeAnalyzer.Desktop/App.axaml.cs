@@ -62,13 +62,19 @@ public partial class App : Application
             var settingsStore = new SqliteAppSettingsStore();
             graphifyPath = await settingsStore.GetAsync(AppSettingsKeys.GraphifyPath);
             var graphifyService = new GraphifyService(graphifyPath);
-            var dependencyService = new DependencyService(graphifyService, new HttpClient());
+            var statusStore = new SqliteAppDependencyStatusStore();
+            // See MainWindow.axaml.cs's HttpClient for why this is 10
+            // minutes, not the 100-second default — DependencyService's own
+            // calls all impose their own short explicit timeouts already,
+            // so this ceiling never affects them; kept consistent anyway.
+            var dependencyService = new DependencyService(
+                graphifyService, new HttpClient { Timeout = TimeSpan.FromMinutes(10) }, statusStore);
 
             var diagnostics = await dependencyService.RunSetupDiagnosticsAsync();
 
             if (!diagnostics.AllHealthy)
             {
-                var wizardViewModel = new SetupWizardViewModel(dependencyService);
+                var wizardViewModel = new SetupWizardViewModel(dependencyService, statusStore);
                 var wizard = new SetupWizardWindow(wizardViewModel);
 
                 var closedTcs = new TaskCompletionSource();

@@ -719,6 +719,21 @@ The implementation owns:
 
 This keeps Graphify-specific CLI behavior outside the UI layer.
 
+**Bug found and fixed via real usage (2026-08-21):** command construction originally interpolated
+paths into a single quoted string (`$"extract \"{sourcePath}\" --code-only"`) assigned to
+`ProcessStartInfo.Arguments`. Windows' argv-parsing rule (`CommandLineToArgvW`) treats a backslash
+immediately before a closing `"` as escaping that quote into a literal character rather than closing
+the argument — so any source path ending in `\` (routine output from a folder picker) caused the
+closing quote to not actually close, silently absorbing the next token (`--code-only`) into the path
+argument. Real symptom hit by a real folder selection: `graphify extract failed (exit 1): error: path
+not found: C:\...\python-hls-streaming" --code-only` — the stray `"` and swallowed flag are visible
+directly in that error text. Fixed by building every command (`extract`, `cluster-only`,
+`merge-graphs`, `update`) via `ProcessStartInfo.ArgumentList` instead (each argument its own array
+element, no manual quoting at all) — the same approach `QueryAsync` already used for exactly this
+reason (a chat question's arbitrary text). Verified: re-ran the exact failing scenario (a real source
+path with a trailing backslash) through a full `BuildGraphAsync` end-to-end — extract + cluster-only
+both completed successfully.
+
 ---
 
 ## Graph build flow
@@ -1000,9 +1015,26 @@ every send, so a Settings change applies to the next message), stream chunks int
 provider/network failure removes the in-progress draft and persists a visible error reply instead —
 confirmed via a real harness run: chat history stayed exactly 1 user+assistant pair per turn, in
 order, after both a "no provider configured" case and a real connection failure to an unreachable
-Ollama. **Known gap:** no Ollama install was reachable on the development machine, and hosted-provider
-credits weren't spent for this — so `StreamChatAsync` producing real streamed tokens into the UI
-(as opposed to the request being built and sent correctly) has not been observed against a live model.
+Ollama. **Resolved (2026-08-21):** Ollama became genuinely installed/running here; ran a real
+end-to-end exchange through `ChatViewModel.SendAsync` against a real 494-node graph and a real model
+(`medgemma:latest`) — got back a real, coherent, on-topic streamed answer, persisted correctly. See
+"HttpClient timeout" below for a real bug this real test caught that no mocked/unreachable-path test
+ever could have.
+
+### HttpClient timeout (bug found via the first real Ollama test)
+
+The first real end-to-end test above failed — not from a pipeline bug, but because `HttpClient`'s
+100-second default `Timeout` killed the request while a ~3GB model was still loading into Ollama's
+memory, before it had generated anything. Every earlier "Ollama unreachable" test failed fast
+(connection refused) and never exercised this path — a real, available, slow-to-load model was
+necessary to find it. Fixed: the shared `HttpClient` instances in `MainWindow.axaml.cs` and
+`App.axaml.cs` now use `Timeout = TimeSpan.FromMinutes(10)` instead of the default — chat streaming
+(and a cold model load) is inherently open-ended, unlike quick reachability/version checks, which
+already bound themselves independently via a linked `CancellationTokenSource` with a short explicit
+timeout (unaffected by the shared client's ceiling either way). `GetModelsAsync` on both
+`OllamaProvider` and `OpenAiCompatibleProvider` got the same explicit 10-second bound added, since
+listing models is metadata-only (no model load) and should still fail fast. Re-verified: the same real
+exchange completed in 5.3 seconds once the model was warm.
 
 Initial retrieval should prioritize graph structure and deterministic search.
 
@@ -1229,12 +1261,13 @@ ILLMProvider
     └── XaiProvider
 ```
 
-Possible abstraction:
+Actual interface (`ILLMProvider`):
 
 ```text
 TestConnectionAsync()
+GetVersionAsync()
 GetModelsAsync()
-StreamChatAsync(...)
+StreamChatAsync(model, messages, ct)
 ```
 
 Provider-specific concerns remain behind implementations:
@@ -1248,6 +1281,113 @@ error mapping
 ```
 
 This keeps chat orchestration provider-neutral.
+
+**Deliberate deviations from an earlier version-resilience spec, and why:**
+- No `CheckConnectionAsync()`/`ListModelsAsync()` renames — `TestConnectionAsync()`/`GetModelsAsync()`
+  already exist, are already tested, and every caller already uses those names. Renaming for
+  terminology-matching alone would be pure churn with no behavior change.
+- No non-streaming `ChatAsync()`. That spec's own text argued against designing one ("do not design
+  `ChatAsync()` returns entire response... instead `StreamChatAsync()`"), nothing in the app needs a
+  non-streaming call, and `StreamChatAsync` already covers every real usage (see Phase 8).
+- No `GenerateEmbeddingAsync()` on the interface — there is no embeddings feature yet (Phase 9
+  deliberately deferred it); adding the method now would be an unused abstraction with nothing to
+  call it.
+
+### Version resilience
+
+`ILLMProvider.GetVersionAsync()` returns the provider's own runtime version when it has one:
+meaningful for `OllamaProvider` (`GET {baseUrl}/api/version`, a local, independently-upgradeable
+service), and always `null` for hosted providers (`OpenAiCompatibleProvider` and its
+`OpenRouterProvider`/`XaiProvider` subclasses) — a hosted API has no client-visible "version" to
+report, so there's nothing to compare.
+
+`OllamaCompatibility.CheckCompatibility(detectedVersion)` (`Services/Providers/OllamaCompatibility.cs`)
+compares a detected Ollama version against `MinSupportedVersion` (currently `0.4.0`) and returns a
+non-blocking warning string when older, or `null` otherwise — including when the version string can't
+be parsed at all (never guess-block on an unrecognized format, e.g. a future Ollama version scheme).
+Deliberately has **no** maximum/"too new" ceiling: the whole point of a version-resilient design is
+that CodeAnalyzer keeps working across Ollama upgrades (it only ever talks to Ollama's stable HTTP
+API, never anything version-specific), so a newer Ollama is the expected, desired case — flagging it
+as a compatibility risk would generate a false warning on every routine Ollama update, undermining the
+goal. `DependencyService.CheckOllamaAsync` calls this and surfaces the result as
+`DependencyStatus.CompatibilityWarning`, shown (non-blockingly — `CanProceed` is unaffected) in the
+setup wizard.
+
+**Verified:** `OllamaCompatibility.CheckCompatibility` tested directly against `"0.3.0"` (warns,
+correctly below 0.4.0), `"0.4.0"` and `"0.9.2"` (no warning), `"v0.5.4-rc1"` (v-prefix and suffix
+stripped correctly, no warning), and `"garbage"`/`null` (unparsable/unknown, no false warning).
+**Resolved (2026-08-21):** Ollama became genuinely installed/running here (version `0.32.15`).
+`GetVersionAsync()` correctly returned `"0.32.15"` from a real `/api/version` call, and
+`CheckCompatibility("0.32.15")` correctly produced no warning (well above the `0.4.0` floor) — the
+live path now matches what the synthetic-string tests already predicted.
+
+### Per-provider configuration (`llm_configuration`)
+
+Each provider remembers its own model and endpoint independently:
+
+```sql
+CREATE TABLE llm_configuration (
+    provider TEXT PRIMARY KEY,      -- 'Ollama' | 'OpenRouter' | 'xAI'
+    model_name TEXT,
+    endpoint TEXT,                  -- Ollama's base URL only; null for hosted providers (fixed URLs)
+    last_verified_at TEXT
+);
+```
+
+Fixes a real UX gap the earlier flat `app_settings.selected_model`/`ollama_base_url` design had:
+switching the active provider in Settings used to silently discard whatever model you'd typed for the
+provider you switched away from. `ILlmConfigurationStore`/`SqliteLlmConfigurationStore` load/save per
+provider name; `SettingsViewModel` reloads the selected provider's own row on every radio-button
+switch. `AppSettingsKeys.ActiveProvider` (plain `app_settings`) still holds which provider is
+currently selected — that's app-level UI state, not any one provider's configuration, so it stays
+where it was.
+
+`SettingsViewModel.TestConnectionAsync` also now calls `provider.GetVersionAsync()` (surfacing an
+Ollama compatibility warning inline in Settings, not just the setup wizard). The Settings window's
+Model field is an `AutoCompleteBox` (suggestions from `AvailableModels`, always still free-text-
+editable, since a freshly-released model may not appear in a list yet). **Deliberately no
+embedding-model selector**: that would be UI for a feature (Phase 9's deferred embeddings) that
+doesn't exist — matches this doc's "don't design for hypothetical future requirements."
+
+**Model discovery is automatic, not gated behind Test Connection.** `RefreshAvailableModelsAsync()`
+runs the moment a provider is selected (`OnIsOllamaSelectedChanged`/etc. → `LoadProviderStateAsync`) —
+Ollama needs no credential, so there's no reason to make the user click Test Connection first just to
+see what models it has. Hosted providers still need a saved key before their model list is reachable;
+until then the list is silently empty (not an error — `TestConnectionAsync` is where key problems get
+reported) and re-fetches automatically the moment Test Connection succeeds. `ModelsHintText` reports
+what happened ("3 models found.", "No models found — pull one first: ollama pull llama3.1:8b", "Could
+not list models — type one manually.") instead of a static instruction that was accurate for neither
+case. If nothing has ever been explicitly saved for a provider, `LoadProviderStateAsync` auto-picks
+the first discovered model rather than leaving the field blank — a previously-saved choice is never
+overwritten by this. An explicit "Auto" button next to the Model field (`AutoPickModelCommand`,
+Ollama only) re-triggers the same pick on demand.
+
+**Verified:** real round-trip — saved distinct models for Ollama (`llama3.1:8b`) and OpenRouter
+(`openai/gpt-4o`), confirmed `xAI` (never saved) returns null rather than a stale row, confirmed
+`MarkVerifiedAsync` stamps `last_verified_at` without touching `model_name`, and — the actual bug
+this fixes — confirmed switching `SettingsViewModel` between Ollama → OpenRouter → back to Ollama
+reloads each provider's own remembered model rather than clobbering it.
+
+### Dependency status caching (`app_dependencies`)
+
+```sql
+CREATE TABLE app_dependencies (
+    dependency_name TEXT PRIMARY KEY,   -- 'Graphify' | 'Ollama'
+    version TEXT,
+    path TEXT,
+    status TEXT NOT NULL,               -- 'OK' | 'Missing'
+    last_checked_at TEXT NOT NULL
+);
+```
+
+`DependencyService` persists each live check result here (`IAppDependencyStatusStore`/
+`SqliteAppDependencyStatusStore`); `SetupWizardViewModel.LoadCachedStatusAsync()` paints last-known
+status immediately on the wizard's first paint and on "Check Again", before the live re-check (which
+always still runs and is authoritative) completes — this is Phase 10's "verify the wizard's Check
+Again flow feels fast, not a full app restart" requirement, actually implemented rather than just
+noted as a goal. **Verified:** real round-trip through `DependencyService.CheckOllamaAsync` (against
+this machine's genuinely-unreachable Ollama) confirmed the cache correctly stores `status: "Missing"`,
+and `SetupWizardViewModel.LoadCachedStatusAsync()` correctly repaints that cached state.
 
 ---
 

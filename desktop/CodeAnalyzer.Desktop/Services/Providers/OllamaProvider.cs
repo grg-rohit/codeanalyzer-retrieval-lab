@@ -33,12 +33,39 @@ public sealed class OllamaProvider(HttpClient httpClient, string baseUrl = "http
         }
     }
 
+    public async Task<string?> GetVersionAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+
+            var response = await httpClient.GetAsync($"{baseUrl}/api/version", cts.Token);
+            if (!response.IsSuccessStatusCode)
+                return null;
+
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
+            return document.RootElement.TryGetProperty("version", out var version) ? version.GetString() : null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or JsonException)
+        {
+            return null;
+        }
+    }
+
     public async Task<IReadOnlyList<string>> GetModelsAsync(CancellationToken cancellationToken = default)
     {
-        var response = await httpClient.GetAsync($"{baseUrl}/api/tags", cancellationToken);
+        // A short explicit bound, same as TestConnectionAsync/GetVersionAsync —
+        // listing installed models is metadata-only (no model load), so it
+        // should fail fast rather than inherit the shared HttpClient's long
+        // timeout (which exists for the genuinely slow StreamChatAsync case).
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(10));
+
+        var response = await httpClient.GetAsync($"{baseUrl}/api/tags", cts.Token);
         response.EnsureSuccessStatusCode();
 
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
         if (!document.RootElement.TryGetProperty("models", out var models))
             return [];
 

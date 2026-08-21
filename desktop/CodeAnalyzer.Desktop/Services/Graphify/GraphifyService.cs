@@ -75,9 +75,22 @@ public sealed partial class GraphifyService(string? executablePath = null) : IGr
         try
         {
             // ── 1. Extract the repository, with --postgres attached if given ──
-            var extractArgs = $"extract \"{sourcePath}\" --code-only";
+            // Built as an ArgumentList, not an interpolated quoted string —
+            // ProcessStartInfo.Arguments' manual quoting mishandles a path
+            // ending in a backslash (Windows argv-parsing rule: a backslash
+            // right before a closing quote escapes the quote instead of
+            // closing it, silently swallowing the next argument into the
+            // path). Verified: a real folder path ending in "\" caused
+            // exactly this — "--code-only" got absorbed into the path
+            // argument and graphify reported "path not found". ArgumentList
+            // passes each argument as its own array element, no quoting
+            // involved, so this can't happen regardless of the path's shape.
+            var extractArgs = new List<string> { "extract", sourcePath, "--code-only" };
             if (!string.IsNullOrWhiteSpace(postgresDsn))
-                extractArgs += $" --postgres \"{postgresDsn}\"";
+            {
+                extractArgs.Add("--postgres");
+                extractArgs.Add(postgresDsn);
+            }
 
             progress.Report($"Running: graphify extract \"{sourcePath}\" --code-only{(postgresDsn is null ? "" : " --postgres " + MaskDsn(postgresDsn))}");
             var (extractExitCode, _, extractStderr) = await RunAsync(
@@ -108,7 +121,7 @@ public sealed partial class GraphifyService(string? executablePath = null) : IGr
 
                 progress.Report($"Running: graphify extract \"{stagingDir}\" --code-only (schema file)");
                 var (schemaExitCode, _, schemaStderr) = await RunAsync(
-                    $"extract \"{stagingDir}\" --code-only --force", stagingDir, progress, cancellationToken);
+                    ["extract", stagingDir, "--code-only", "--force"], stagingDir, progress, cancellationToken);
 
                 if (schemaExitCode != 0)
                 {
@@ -127,7 +140,7 @@ public sealed partial class GraphifyService(string? executablePath = null) : IGr
 
                 progress.Report("Running: graphify merge-graphs (combining schema file into repository graph)");
                 var (mergeExitCode, _, mergeStderr) = await RunAsync(
-                    $"merge-graphs \"{mainGraphJson}\" \"{schemaGraphJson}\" --out \"{mainGraphJson}\"",
+                    ["merge-graphs", mainGraphJson, schemaGraphJson, "--out", mainGraphJson],
                     sourcePath, progress, cancellationToken);
 
                 if (mergeExitCode != 0)
@@ -142,7 +155,7 @@ public sealed partial class GraphifyService(string? executablePath = null) : IGr
             // ──    including anything just merged in) ──────────────────────
             progress.Report($"Running: graphify cluster-only \"{sourcePath}\"");
             var (clusterExitCode, _, clusterStderr) = await RunAsync(
-                $"cluster-only \"{sourcePath}\"", sourcePath, progress, cancellationToken);
+                ["cluster-only", sourcePath], sourcePath, progress, cancellationToken);
 
             if (clusterExitCode != 0)
             {
@@ -217,7 +230,7 @@ public sealed partial class GraphifyService(string? executablePath = null) : IGr
         {
             progress.Report($"Running: graphify update \"{sourcePath}\"");
             var (exitCode, _, stderr) = await RunAsync(
-                $"update \"{sourcePath}\"", sourcePath, progress, cancellationToken);
+                ["update", sourcePath], sourcePath, progress, cancellationToken);
 
             if (exitCode != 0)
             {

@@ -5,20 +5,36 @@
         xmlns:webview="clr-namespace:Avalonia.Controls;assembly=Avalonia.Controls.WebView"
         xmlns:vm="clr-namespace:CodeAnalyzer.Desktop.ViewModels"
         xmlns:models="clr-namespace:CodeAnalyzer.Desktop.Models"
+        xmlns:converters="clr-namespace:CodeAnalyzer.Desktop.Converters"
         mc:Ignorable="d" d:DesignWidth="1200" d:DesignHeight="750"
         x:Class="CodeAnalyzer.Desktop.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="CodeAnalyzer"
         Width="1200" Height="750">
 
-    <Grid ColumnDefinitions="300,*,360">
+    <Grid x:Name="RootGrid">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="300" MinWidth="48" MaxWidth="520" />
+            <ColumnDefinition Width="5" />
+            <ColumnDefinition Width="*" MinWidth="200" />
+            <ColumnDefinition Width="5" />
+            <ColumnDefinition Width="360" MinWidth="280" MaxWidth="640" />
+        </Grid.ColumnDefinitions>
 
         <!-- ── Left pane: source selection + controls ── -->
         <Border Grid.Column="0" Background="{DynamicResource SystemChromeMediumLowColor}" Padding="12">
-            <ScrollViewer>
-            <StackPanel Spacing="12">
-                <TextBlock Text="Repository" FontWeight="Bold" FontSize="16" />
+            <Grid RowDefinitions="Auto,*">
 
+                <!-- Hamburger toggle — always visible, even collapsed. -->
+                <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="10" Margin="0,0,0,10">
+                    <Button Content="☰" Click="OnToggleRepositoryPane" Padding="6,4"
+                            Background="Transparent" BorderThickness="0" FontSize="15" />
+                    <TextBlock x:Name="RepositoryTitle" Text="Repository" FontWeight="Bold" FontSize="16"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+
+            <ScrollViewer Grid.Row="1" x:Name="RepositoryContent">
+            <StackPanel Spacing="12">
                 <Button Content="Select Folder…" Command="{Binding SelectFolderCommand}" HorizontalAlignment="Stretch" />
 
                 <TextBlock Text="{Binding SelectedPathDisplay}"
@@ -75,10 +91,13 @@
                          VerticalContentAlignment="Top" />
             </StackPanel>
             </ScrollViewer>
+            </Grid>
         </Border>
 
+        <GridSplitter Grid.Column="1" Background="Transparent" ResizeDirection="Columns" />
+
         <!-- ── Middle pane: graph view (Phase 5 wires this up further) ── -->
-        <Grid Grid.Column="1">
+        <Grid Grid.Column="2">
             <TextBlock Text="No graph has been built for this repository yet. Select a repository and click Build Graph."
                        IsVisible="{Binding !IsGraphVisible}"
                        HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -87,62 +106,129 @@
             <webview:NativeWebView Source="{Binding GraphSource}" IsVisible="{Binding IsGraphVisible}" />
         </Grid>
 
+        <GridSplitter Grid.Column="3" Background="Transparent" ResizeDirection="Columns" />
+
         <!-- ── Right pane: chat ── -->
-        <Border Grid.Column="2" Background="{DynamicResource SystemChromeMediumLowColor}" Padding="12">
-            <Grid RowDefinitions="Auto,Auto,120,Auto,*,Auto" x:DataType="vm:MainWindowViewModel">
+        <Border Grid.Column="4" Background="#141414" Padding="0">
+            <Grid RowDefinitions="Auto,Auto,150,Auto,*,Auto" x:DataType="vm:MainWindowViewModel" Margin="14">
 
-                <StackPanel Grid.Row="0" Orientation="Horizontal">
-                    <TextBlock Text="Chat" FontWeight="Bold" FontSize="16" HorizontalAlignment="Left" />
-                    <Button Content="Settings" Click="OnSettingsClick" HorizontalAlignment="Right" Margin="16,0,0,0" />
-                </StackPanel>
+                <Grid.Styles>
+                    <!-- Rounded, borderless session rows with a soft accent highlight when
+                         selected — FluentTheme's default ListBoxItem chrome is square and
+                         boxy; this is the only thing overridden. -->
+                    <Style Selector="ListBoxItem">
+                        <Setter Property="CornerRadius" Value="8" />
+                        <Setter Property="Margin" Value="0,1" />
+                        <Setter Property="Padding" Value="10,7" />
+                    </Style>
+                    <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+                        <Setter Property="Background" Value="#2A2A2A" />
+                    </Style>
+                    <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter">
+                        <Setter Property="Background" Value="#1F1F1F" />
+                    </Style>
+                    <!-- Flat, minimal icon buttons for the session-actions toolbar. -->
+                    <Style Selector="Button.iconAction">
+                        <Setter Property="Padding" Value="6,4" />
+                        <Setter Property="Background" Value="Transparent" />
+                        <Setter Property="BorderThickness" Value="0" />
+                        <Setter Property="FontSize" Value="13" />
+                        <Setter Property="Opacity" Value="0.75" />
+                    </Style>
+                    <Style Selector="Button.iconAction:pointerover /template/ ContentPresenter">
+                        <Setter Property="Background" Value="#1F1F1F" />
+                    </Style>
+                </Grid.Styles>
 
-                <Button Grid.Row="1" Content="New Chat" Command="{Binding Chat.NewChatCommand}"
-                        HorizontalAlignment="Stretch" Margin="0,8,0,4" />
+                <!-- Header -->
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="2,0,2,14">
+                    <TextBlock Grid.Column="0" Text="Chat" FontWeight="SemiBold" FontSize="17" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" x:Name="ToggleGraphButton" Content="⛶ Hide Graph"
+                            ToolTip.Tip="Hide the graph pane and expand chat" Classes="iconAction"
+                            FontSize="12" Margin="0,0,6,0" Click="OnToggleGraphPane" />
+                    <Button Grid.Column="2" Content="⚙" ToolTip.Tip="Settings" Classes="iconAction"
+                            FontSize="15" Click="OnSettingsClick" />
+                </Grid>
+
+                <!-- New Chat -->
+                <Button Grid.Row="1" Content="＋  New Chat" Command="{Binding Chat.NewChatCommand}"
+                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                        Padding="10,8" Margin="0,0,0,8" CornerRadius="8"
+                        Background="#1F1F1F" BorderThickness="0" />
 
                 <!-- Session list -->
                 <ListBox Grid.Row="2" ItemsSource="{Binding Chat.Sessions}"
-                         SelectedItem="{Binding Chat.SelectedSession}">
+                         SelectedItem="{Binding Chat.SelectedSession}"
+                         Background="Transparent" BorderThickness="0" Padding="0">
                     <ListBox.ItemTemplate>
                         <DataTemplate x:DataType="models:ChatSession">
-                            <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" FontSize="13" />
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
 
-                <!-- Rename / archive / delete the selected session -->
-                <StackPanel Grid.Row="3" Spacing="4" Margin="0,4,0,8">
-                    <StackPanel Orientation="Horizontal" Spacing="4">
-                        <TextBox Text="{Binding Chat.RenameText}" Width="180" />
-                        <Button Content="Rename" Command="{Binding Chat.RenameCommand}" />
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" Spacing="4">
-                        <Button Content="Archive" Command="{Binding Chat.ArchiveCommand}" />
-                        <Button Content="Delete Permanently" Command="{Binding Chat.DeletePermanentlyCommand}" />
-                    </StackPanel>
-                </StackPanel>
+                <!-- Rename / archive / delete the selected session — a slim icon
+                     toolbar rather than a stack of full-width labeled buttons. -->
+                <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto,Auto" Margin="2,6,2,10">
+                    <TextBox Grid.Column="0" Text="{Binding Chat.RenameText}"
+                              FontSize="12" Padding="8,5" CornerRadius="6"
+                              Background="#1A1A1A" BorderThickness="0" Margin="0,0,6,0" />
+                    <Button Grid.Column="1" Content="✓" ToolTip.Tip="Rename" Classes="iconAction"
+                            Command="{Binding Chat.RenameCommand}" />
+                    <Button Grid.Column="2" Content="🗄" ToolTip.Tip="Archive" Classes="iconAction"
+                            Command="{Binding Chat.ArchiveCommand}" />
+                    <Button Grid.Column="3" Content="🗑" ToolTip.Tip="Delete Permanently" Classes="iconAction"
+                            Command="{Binding Chat.DeletePermanentlyCommand}" />
+                </Grid>
 
                 <!-- Message transcript -->
-                <ScrollViewer Grid.Row="4">
-                    <ItemsControl ItemsSource="{Binding Chat.Messages}">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate x:DataType="models:ChatMessageRecord">
-                                <Border Margin="0,0,0,8" Padding="8" CornerRadius="4"
-                                        Background="{DynamicResource SystemChromeLowColor}">
-                                    <StackPanel Spacing="2">
-                                        <TextBlock Text="{Binding Role}" FontWeight="Bold" FontSize="11" Opacity="0.7" />
-                                        <TextBlock Text="{Binding Content}" TextWrapping="Wrap" FontSize="12" />
-                                    </StackPanel>
-                                </Border>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                </ScrollViewer>
+                <Grid Grid.Row="4">
+                    <!-- Empty state — shown only until the first message exists. -->
+                    <StackPanel IsVisible="{Binding Chat.Messages.Count, Converter={x:Static converters:CountToBoolConverter.Instance}, ConverterParameter=invert}"
+                                VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="6" MaxWidth="240">
+                        <TextBlock Text="💬" FontSize="28" HorizontalAlignment="Center" />
+                        <TextBlock Text="Ask anything about this repository"
+                                   TextAlignment="Center" TextWrapping="Wrap"
+                                   FontSize="14" Opacity="0.55" />
+                    </StackPanel>
 
-                <!-- Send a message -->
-                <StackPanel Grid.Row="5" Orientation="Horizontal" Spacing="4" Margin="0,8,0,0">
-                    <TextBox Text="{Binding Chat.NewMessageText}" Width="260" PlaceholderText="Ask a question…" />
-                    <Button Content="Send" Command="{Binding Chat.SendCommand}" />
-                </StackPanel>
+                    <ScrollViewer IsVisible="{Binding Chat.Messages.Count, Converter={x:Static converters:CountToBoolConverter.Instance}}">
+                        <!-- The list fills 100% of the chat pane's actual width, at any
+                             pane/window size — only each individual bubble caps its own
+                             width (below), so a single message can't become one giant
+                             paragraph-wide line, without leaving a fixed-size dead zone
+                             beside the list when the pane is wide (e.g. after Hide Graph). -->
+                        <ItemsControl ItemsSource="{Binding Chat.Messages}" Margin="0,4">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="models:ChatMessageRecord">
+                                    <Border Margin="0,0,0,10" Padding="10,8" CornerRadius="12"
+                                            MaxWidth="640"
+                                            HorizontalAlignment="{Binding Role, Converter={x:Static converters:RoleToAlignmentConverter.Instance}}"
+                                            Background="{Binding Role, Converter={x:Static converters:RoleToBackgroundConverter.Instance}}">
+                                        <TextBlock Text="{Binding Content}" TextWrapping="Wrap" FontSize="13" />
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                </Grid>
+
+                <!-- Composer — fills the chat pane's full width at any size. -->
+                <Border Grid.Row="5" Margin="0,10,0,0"
+                        CornerRadius="14" Background="#1A1A1A" Padding="12,10">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBox Grid.Column="0" Text="{Binding Chat.NewMessageText}"
+                                 PlaceholderText="Ask a question…"
+                                 AcceptsReturn="True" TextWrapping="Wrap"
+                                 MaxHeight="90" Background="Transparent" BorderThickness="0"
+                                 VerticalAlignment="Center" />
+                        <Button Grid.Column="1" Content="➤" Command="{Binding Chat.SendCommand}"
+                                CornerRadius="16" Width="32" Height="32" Padding="0"
+                                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                                Background="#3A6EF5" BorderThickness="0" Margin="8,0,0,0"
+                                VerticalAlignment="Bottom" />
+                    </Grid>
+                </Border>
             </Grid>
         </Border>
 

@@ -12,4 +12,7 @@ public sealed class DependencyStatus
     public string? Location { get; init; }
 
     public string? ErrorMessage { get; init; }
+
+    /// <summary>Non-blocking — e.g. "Ollama 0.3.1 is older than tested". Null when there's nothing to flag.</summary>
+    public string? CompatibilityWarning { get; init; }
 }

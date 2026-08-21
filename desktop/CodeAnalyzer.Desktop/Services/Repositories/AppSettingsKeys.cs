@@ -9,10 +9,11 @@ public static class AppSettingsKeys
     /// <summary>Optional override for the Graphify executable, when it isn't on PATH.</summary>
     public const string GraphifyPath = "graphify_path";
 
-    /// <summary>"Ollama" | "OpenRouter" | "xAI".</summary>
+    /// <summary>
+    /// "Ollama" | "OpenRouter" | "xAI" — which provider is active. Each
+    /// provider's own model/endpoint choice lives in llm_configuration
+    /// (ILlmConfigurationStore), not here, so switching providers doesn't
+    /// forget the others' settings.
+    /// </summary>
     public const string ActiveProvider = "active_provider";
-    public const string SelectedModel = "selected_model";
-
-    /// <summary>Override for Ollama's base URL; unused for hosted providers (fixed URLs).</summary>
-    public const string OllamaBaseUrl = "ollama_base_url";
 }
