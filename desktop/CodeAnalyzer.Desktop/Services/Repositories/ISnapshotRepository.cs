@@ -10,6 +10,7 @@ public interface ISnapshotRepository
         string repositoryId,
         string? gitCommit,
         string contentFingerprint,
+        string databaseDescriptor,
         string graphJsonPath,
         string graphHtmlPath,
         string? graphReportPath);
