@@ -213,6 +213,7 @@ public partial class ChatViewModel : ObservableObject
 
         IsSending = true;
         ChatMessageRecord? draft = null;
+        var answer = new StringBuilder();
         try
         {
             // Persisting the user's own message can throw too (found for
@@ -269,7 +270,6 @@ public partial class ChatViewModel : ObservableObject
             };
             Messages.Add(draft);
 
-            var answer = new StringBuilder();
             await foreach (var chunk in llmProvider.StreamChatAsync(model, promptMessages))
             {
                 answer.Append(chunk);
@@ -297,11 +297,26 @@ public partial class ChatViewModel : ObservableObject
             // A retrieval, provider, or persistence failure must never
             // corrupt chat history or leave Send looking silently broken —
             // record a visible failure as the reply instead.
-            if (draft is not null)
-                Messages.Remove(draft);
-
             try
             {
+                if (draft is not null && answer.Length > 0)
+                {
+                    var partialText = answer + "\n\n[Response stopped early: " + ex.Message + "]";
+                    draft.Content = partialText;
+
+                    var persistedPartial = await _messageRepository.AddAsync(
+                        sessionId, "assistant", partialText, _snapshotId);
+
+                    var index = Messages.IndexOf(draft);
+                    if (index >= 0)
+                        Messages[index] = persistedPartial;
+
+                    return;
+                }
+
+                if (draft is not null)
+                    Messages.Remove(draft);
+
                 Messages.Add(await _messageRepository.AddAsync(
                     sessionId, "assistant", $"Couldn't get a response: {ex.Message}", _snapshotId));
             }
@@ -382,17 +397,13 @@ public partial class ChatViewModel : ObservableObject
     /// Mirrors SettingsViewModel.BuildCurrentProvider() — reads Phase 6/10's
     /// persisted settings/credentials/llm_configuration fresh on every
     /// send, so a provider change in Settings takes effect on the very next
-    /// message. Returns null when no model is configured, rather than
-    /// guessing one.
+    /// message. "Auto" resolves against the provider's current model list.
     /// </summary>
     private async Task<(ILLMProvider Provider, string Model)?> BuildActiveProviderAsync()
     {
         var providerName = await _settingsStore.GetAsync(AppSettingsKeys.ActiveProvider) ?? "Ollama";
 
         var config = await _llmConfigurationStore.GetAsync(providerName);
-        if (string.IsNullOrWhiteSpace(config?.ModelName))
-            return null;
-        var model = config.ModelName;
 
         ILLMProvider provider = providerName switch
         {
@@ -400,8 +411,27 @@ public partial class ChatViewModel : ObservableObject
                 _httpClient, await _credentialStore.GetAsync(CredentialKeys.OpenRouterApiKey) ?? string.Empty),
             "xAI" => new XaiProvider(
                 _httpClient, await _credentialStore.GetAsync(CredentialKeys.XaiApiKey) ?? string.Empty),
-            _ => new OllamaProvider(_httpClient, config.Endpoint ?? "http://localhost:11434"),
+            "Gemini" => new GeminiProvider(
+                _httpClient, await _credentialStore.GetAsync(CredentialKeys.GeminiApiKey) ?? string.Empty),
+            _ => new OllamaProvider(_httpClient, config?.Endpoint ?? "http://localhost:11434"),
         };
+
+        var model = config?.ModelName;
+        var shouldAutoPick = string.IsNullOrWhiteSpace(model) || model == SettingsViewModel.AutoModelOption;
+        if (shouldAutoPick)
+        {
+            var models = await provider.GetModelsAsync();
+            model = models.FirstOrDefault();
+        }
+        else
+        {
+            var models = await provider.GetModelsAsync();
+            if (!models.Contains(model))
+                model = models.FirstOrDefault();
+        }
+
+        if (string.IsNullOrWhiteSpace(model))
+            return null;
 
         return (provider, model);
     }

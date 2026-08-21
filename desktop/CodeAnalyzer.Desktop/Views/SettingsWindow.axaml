@@ -18,6 +18,7 @@
             <RadioButton Content="Ollama (local)" GroupName="Provider" IsChecked="{Binding IsOllamaSelected}" />
             <RadioButton Content="OpenRouter" GroupName="Provider" IsChecked="{Binding IsOpenRouterSelected}" />
             <RadioButton Content="xAI (Grok)" GroupName="Provider" IsChecked="{Binding IsXaiSelected}" />
+            <RadioButton Content="Google Gemini" GroupName="Provider" IsChecked="{Binding IsGeminiSelected}" />
         </StackPanel>
 
         <StackPanel Spacing="4" IsVisible="{Binding IsOllamaSelected}">
@@ -35,12 +36,13 @@
         <StackPanel Spacing="4">
             <TextBlock Text="Model" FontSize="12" Opacity="0.7" />
             <Grid ColumnDefinitions="*,Auto">
-                <AutoCompleteBox Grid.Column="0" Text="{Binding Model}"
-                                  ItemsSource="{Binding AvailableModels}"
-                                  FilterMode="Contains"
-                                  PlaceholderText="e.g. llama3.1:8b, or a provider model id" />
-                <Button Grid.Column="1" Content="Auto" ToolTip.Tip="Pick the first available model automatically"
-                        Command="{Binding AutoPickModelCommand}" IsVisible="{Binding IsOllamaSelected}"
+                <ComboBox Grid.Column="0"
+                          ItemsSource="{Binding AvailableModels}"
+                          SelectedItem="{Binding Model}"
+                          PlaceholderText="Select a model"
+                          HorizontalAlignment="Stretch" />
+                <Button Grid.Column="1" Content="Auto" ToolTip.Tip="Let the active provider choose from its available models"
+                        Command="{Binding AutoPickModelCommand}"
                         Margin="6,0,0,0" />
             </Grid>
             <TextBlock Text="{Binding ModelsHintText}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />

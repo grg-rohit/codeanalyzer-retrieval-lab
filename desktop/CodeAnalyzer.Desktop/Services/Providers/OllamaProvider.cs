@@ -86,6 +86,10 @@ public sealed class OllamaProvider(HttpClient httpClient, string baseUrl = "http
                 model,
                 messages = messages.Select(m => new { role = m.Role, content = m.Content }),
                 stream = true,
+                options = new
+                {
+                    num_predict = 2048,
+                },
             }),
         };
 

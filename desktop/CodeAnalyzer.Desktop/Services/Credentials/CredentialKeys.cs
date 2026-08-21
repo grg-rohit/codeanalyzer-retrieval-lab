@@ -5,4 +5,5 @@ public static class CredentialKeys
 {
     public const string OpenRouterApiKey = "openrouter_api_key";
     public const string XaiApiKey = "xai_api_key";
+    public const string GeminiApiKey = "gemini_api_key";
 }

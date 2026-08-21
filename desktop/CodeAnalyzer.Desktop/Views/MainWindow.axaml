@@ -18,7 +18,7 @@
             <ColumnDefinition Width="5" />
             <ColumnDefinition Width="*" MinWidth="200" />
             <ColumnDefinition Width="5" />
-            <ColumnDefinition Width="360" MinWidth="280" MaxWidth="640" />
+            <ColumnDefinition Width="360" MinWidth="280" />
         </Grid.ColumnDefinitions>
 
         <!-- ── Left pane: source selection + controls ── -->
@@ -106,7 +106,7 @@
             <webview:NativeWebView Source="{Binding GraphSource}" IsVisible="{Binding IsGraphVisible}" />
         </Grid>
 
-        <GridSplitter Grid.Column="3" Background="Transparent" ResizeDirection="Columns" />
+        <GridSplitter x:Name="GraphSplitter" Grid.Column="3" Background="Transparent" ResizeDirection="Columns" />
 
         <!-- ── Right pane: chat ── -->
         <Border Grid.Column="4" Background="#141414" Padding="0">
