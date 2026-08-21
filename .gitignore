@@ -1,0 +1,50 @@
+# ── Secrets — never commit ─────────────────────────────────────────────────
+.env
+.env.local
+.env.*.local
+
+# ── Machine-local overrides (e.g. port remaps to avoid other projects' containers) ──
+docker-compose.override.yml
+secrets/*.txt
+secrets/*.key
+secrets/*.pem
+!secrets/README.md
+
+# ── Python ──────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.venv-cli/
+.cli-data/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.db
+*.sqlite
+*.sqlite3
+
+# ── Node / frontend ────────────────────────────────────────────────────────
+node_modules/
+.next/
+out/
+frontend/dist/
+
+# ── Editors / OS ───────────────────────────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ── Build / misc ───────────────────────────────────────────────────────────
+dist/
+build/
+*.log
+sync_conflicts.jsonl
+
+# ── External tools cloned for reference (not part of this project) ──────────
+graphify/

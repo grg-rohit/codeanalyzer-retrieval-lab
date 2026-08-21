@@ -1,0 +1,91 @@
+CodeAnalyzer CLI — run examples
+================================
+
+Setup (one-time, already done on this machine):
+  - Native venv:      .venv-cli\
+  - Local CLI data:   .cli-data\   (separate from the Docker stack's data)
+  - Wrappers:         run-cli.ps1 (PowerShell)   run-cli.sh (Git Bash)
+
+The wrappers point the CLI at your Docker services (Qdrant, Neo4j, Ollama)
+via localhost, and keep results in a local SQLite DB instead of touching
+anything inside the containers. Docker stack must be running first:
+  docker compose up -d --wait
+
+Replace <REPO_PATH> below with the folder you want to analyze, e.g.
+  PowerShell: "C:\Users\you\Projects\my-repo"
+  Git Bash:   "/c/Users/you/Projects/my-repo"
+
+
+1. Check everything is reachable
+---------------------------------
+PowerShell:
+  .\run-cli.ps1 health --api-url http://localhost:8010
+
+Git Bash:
+  ./run-cli.sh health --api-url http://localhost:8010
+
+
+2. Scan a repo (records every file, skips secrets automatically)
+------------------------------------------------------------------
+PowerShell:
+  .\run-cli.ps1 scan "<REPO_PATH>"
+
+Git Bash:
+  ./run-cli.sh scan "<REPO_PATH>"
+
+
+3. Parse a repo (extracts classes/functions/relationships)
+------------------------------------------------------------
+PowerShell:
+  .\run-cli.ps1 parse "<REPO_PATH>"
+
+Git Bash:
+  ./run-cli.sh parse "<REPO_PATH>"
+
+
+4. Full pipeline: scan + parse + build graph (most common command)
+----------------------------------------------------------------------
+PowerShell:
+  .\run-cli.ps1 graph build "<REPO_PATH>"
+
+Git Bash:
+  ./run-cli.sh graph build "<REPO_PATH>"
+
+Optional flags:
+  --branch <name>     record a branch name (default: main)
+  --commit <sha>      record a commit hash
+  --skip-scan          reuse existing scanned metadata, skip re-scanning
+  --skip-parse         reuse existing parsed metadata, skip re-parsing
+
+Example — rebuild the graph without re-scanning/re-parsing:
+  .\run-cli.ps1 graph build "<REPO_PATH>" --skip-scan --skip-parse
+
+NOTE: this is the slow one. For ~180 files it took about 3.5 minutes,
+mostly spent writing ~1,600 nodes and ~4,800 edges into local SQLite one
+row at a time. Let it finish — it is not stuck.
+
+
+5. Not installed yet (need [embeddings] / [export] extras — ask to add)
+---------------------------------------------------------------------------
+  .\run-cli.ps1 embed "<REPO_PATH>"
+  .\run-cli.ps1 chat --repo <repository_id>
+  .\run-cli.ps1 export "<REPO_PATH>" --format dot --out out.dot
+
+
+Important caveats
+------------------
+- scan / parse / graph build / embed show a live progress spinner that
+  needs a REAL terminal window. Running them through a piped/captured
+  process (not an actual PowerShell or Git Bash window you have open)
+  can make the spinner hang instead of erroring. If a command seems
+  stuck for a long time with no interactive window behind it, that's why.
+
+- Each `graph build` / `scan` prints a "Repository ID" like
+  repo-a08903c7a1053c5b — this ID is deterministic (hashed from the
+  resolved repo path), so re-running against the same path always
+  reuses the same repository record.
+
+- Local results live in:
+    .cli-data\codeanalyzer.db   — scanned/parsed metadata (entities, files)
+    .cli-data\graph.db          — graph nodes and edges
+  These are separate from anything in the Docker containers.
