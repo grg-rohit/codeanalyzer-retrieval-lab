@@ -5,17 +5,20 @@ using System.Threading;
 using System.Threading.Tasks;
 using CodeAnalyzer.Desktop.Models;
 using CodeAnalyzer.Desktop.Services.Graphify;
+using CodeAnalyzer.Desktop.Services.Repositories;
 
 namespace CodeAnalyzer.Desktop.Services;
 
-public sealed class DependencyService(IGraphifyService graphifyService, HttpClient httpClient) : IDependencyService
+public sealed class DependencyService(
+    IGraphifyService graphifyService, HttpClient httpClient, IAppDependencyStatusStore? statusStore = null)
+    : IDependencyService
 {
     private const string OllamaBaseUrl = "http://localhost:11434";
 
     public async Task<DependencyStatus> CheckGraphifyAsync(CancellationToken cancellationToken = default)
     {
         var version = await graphifyService.GetVersionAsync(cancellationToken);
-        return version is null
+        var status = version is null
             ? new DependencyStatus
             {
                 Name = "Graphify",
@@ -23,6 +26,9 @@ public sealed class DependencyService(IGraphifyService graphifyService, HttpClie
                 ErrorMessage = "The 'graphify' command isn't on PATH. Install it with: uv tool install graphifyy",
             }
             : new DependencyStatus { Name = "Graphify", Installed = true, Version = version };
+
+        await CacheStatusAsync("Graphify", status, path: null);
+        return status;
     }
 
     public async Task<DependencyStatus> CheckOllamaAsync(CancellationToken cancellationToken = default)
@@ -33,23 +39,68 @@ public sealed class DependencyService(IGraphifyService graphifyService, HttpClie
             cts.CancelAfter(TimeSpan.FromSeconds(3));
 
             var response = await httpClient.GetAsync($"{OllamaBaseUrl}/api/tags", cts.Token);
-            return response.IsSuccessStatusCode
-                ? new DependencyStatus { Name = "Ollama", Installed = true, Location = OllamaBaseUrl }
-                : new DependencyStatus
+            if (!response.IsSuccessStatusCode)
+            {
+                return new DependencyStatus
                 {
                     Name = "Ollama",
                     Installed = false,
                     ErrorMessage = $"Ollama responded with {(int)response.StatusCode} {response.StatusCode}",
                 };
+            }
+
+            var version = await TryGetOllamaVersionAsync(cancellationToken);
+            var status = new DependencyStatus
+            {
+                Name = "Ollama",
+                Installed = true,
+                Location = OllamaBaseUrl,
+                Version = version,
+                CompatibilityWarning = Providers.OllamaCompatibility.CheckCompatibility(version),
+            };
+            await CacheStatusAsync("Ollama", status, OllamaBaseUrl);
+            return status;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException)
         {
-            return new DependencyStatus
+            var status = new DependencyStatus
             {
                 Name = "Ollama",
                 Installed = false,
                 ErrorMessage = "Ollama isn't running or isn't installed (no response from localhost:11434).",
             };
+            await CacheStatusAsync("Ollama", status, path: null);
+            return status;
+        }
+    }
+
+    private Task CacheStatusAsync(string dependencyName, DependencyStatus status, string? path) =>
+        statusStore?.SaveAsync(dependencyName, status.Version, path, status.Installed ? "OK" : "Missing")
+            ?? Task.CompletedTask;
+
+    /// <summary>
+    /// Best-effort: an older Ollama or a proxy in front of it might not
+    /// expose /api/version at all — that's not a reason to report Ollama as
+    /// unreachable when /api/tags above already succeeded, so a failure
+    /// here just means no version to display, not a dependency failure.
+    /// </summary>
+    private async Task<string?> TryGetOllamaVersionAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(3));
+
+            var response = await httpClient.GetAsync($"{OllamaBaseUrl}/api/version", cts.Token);
+            if (!response.IsSuccessStatusCode)
+                return null;
+
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
+            return document.RootElement.TryGetProperty("version", out var v) ? v.GetString() : null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or JsonException)
+        {
+            return null;
         }
     }
 

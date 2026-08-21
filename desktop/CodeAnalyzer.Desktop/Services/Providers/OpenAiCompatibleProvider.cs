@@ -58,15 +58,24 @@ public class OpenAiCompatibleProvider(
         }
     }
 
+    /// <summary>Hosted APIs have no client-visible runtime version — there's nothing to detect or compare.</summary>
+    public Task<string?> GetVersionAsync(CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
+
     public async Task<IReadOnlyList<string>> GetModelsAsync(CancellationToken cancellationToken = default)
     {
+        // Short explicit bound, same reasoning as OllamaProvider.GetModelsAsync
+        // — a metadata listing call should fail fast, not inherit the shared
+        // HttpClient's long timeout (there for genuinely slow chat streaming).
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(10));
+
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/models");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-        var response = await httpClient.SendAsync(request, cancellationToken);
+        var response = await httpClient.SendAsync(request, cts.Token);
         response.EnsureSuccessStatusCode();
 
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
         if (!document.RootElement.TryGetProperty("data", out var data))
             return [];
 

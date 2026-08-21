@@ -34,7 +34,16 @@
 
         <StackPanel Spacing="4">
             <TextBlock Text="Model" FontSize="12" Opacity="0.7" />
-            <TextBox Text="{Binding Model}" PlaceholderText="e.g. llama3.1:8b, or a provider model id" />
+            <Grid ColumnDefinitions="*,Auto">
+                <AutoCompleteBox Grid.Column="0" Text="{Binding Model}"
+                                  ItemsSource="{Binding AvailableModels}"
+                                  FilterMode="Contains"
+                                  PlaceholderText="e.g. llama3.1:8b, or a provider model id" />
+                <Button Grid.Column="1" Content="Auto" ToolTip.Tip="Pick the first available model automatically"
+                        Command="{Binding AutoPickModelCommand}" IsVisible="{Binding IsOllamaSelected}"
+                        Margin="6,0,0,0" />
+            </Grid>
+            <TextBlock Text="{Binding ModelsHintText}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
         </StackPanel>
 
         <StackPanel Orientation="Horizontal" Spacing="8">

@@ -35,6 +35,12 @@
             <StackPanel Spacing="4">
                 <TextBlock Text="Ollama (optional — needed for local AI chat later)" FontWeight="Bold" />
                 <TextBlock Text="✓ Runtime installed, API reachable" Foreground="Green" IsVisible="{Binding OllamaStatus.Installed}" />
+                <TextBlock Text="{Binding OllamaStatus.Version, StringFormat='Version: {0}'}"
+                           IsVisible="{Binding OllamaStatus.Version, Converter={x:Static ObjectConverters.IsNotNull}}"
+                           FontSize="12" Opacity="0.8" />
+                <TextBlock Text="{Binding OllamaStatus.CompatibilityWarning}" TextWrapping="Wrap" FontSize="12"
+                           Foreground="Orange"
+                           IsVisible="{Binding OllamaStatus.CompatibilityWarning, Converter={x:Static ObjectConverters.IsNotNull}}" />
                 <TextBlock Text="✗ Not reachable" Foreground="Red" IsVisible="{Binding !OllamaStatus.Installed}" />
                 <TextBlock Text="{Binding OllamaStatus.ErrorMessage}" TextWrapping="Wrap" FontSize="12"
                            IsVisible="{Binding !OllamaStatus.Installed}" />
@@ -46,9 +52,9 @@
                 <TextBlock Text="{Binding ModelsStatus.Version, StringFormat='Model: {0}'}"
                            IsVisible="{Binding ModelsStatus.Installed}" FontSize="12" Opacity="0.8" />
                 <TextBlock Text="✗ No model installed" Foreground="Red"
-                           IsVisible="{Binding OllamaStatus.Installed}" />
+                           IsVisible="{Binding !ModelsStatus.Installed}" />
                 <TextBlock Text="{Binding ModelsStatus.ErrorMessage}" TextWrapping="Wrap" FontSize="12"
-                           IsVisible="{Binding OllamaStatus.Installed}" />
+                           IsVisible="{Binding !ModelsStatus.Installed}" />
             </StackPanel>
         </Border>
 

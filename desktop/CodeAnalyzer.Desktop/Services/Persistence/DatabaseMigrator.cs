@@ -127,6 +127,29 @@ public static class DatabaseMigrator
             snapshot_id UNINDEXED
         );
         """,
+
+        // v5 — version-resilient LLM/dependency layer. Each hosted or local
+        // provider remembers its own model/endpoint choice independently
+        // (switching providers in Settings no longer forgets the others');
+        // dependency check results are cached so the setup wizard can show
+        // last-known status instantly instead of blank while a live
+        // re-check runs.
+        """
+        CREATE TABLE llm_configuration (
+            provider TEXT PRIMARY KEY,
+            model_name TEXT,
+            endpoint TEXT,
+            last_verified_at TEXT
+        );
+
+        CREATE TABLE app_dependencies (
+            dependency_name TEXT PRIMARY KEY,
+            version TEXT,
+            path TEXT,
+            status TEXT NOT NULL,
+            last_checked_at TEXT NOT NULL
+        );
+        """,
     ];
 
     public static void Migrate(SqliteConnection connection)

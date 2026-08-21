@@ -15,6 +15,15 @@ public interface ILLMProvider
 {
     Task<ProviderConnectionResult> TestConnectionAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// The provider runtime's own version, when it has one — meaningful for
+    /// Ollama (a locally-running, independently-upgradeable service); null
+    /// for hosted providers (OpenRouter/xAI have no client-visible "version"
+    /// to report). Never throws — a failed lookup returns null, the same as
+    /// "no version information available."
+    /// </summary>
+    Task<string?> GetVersionAsync(CancellationToken cancellationToken = default);
+
     Task<IReadOnlyList<string>> GetModelsAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Yields response text chunks as they stream in.</summary>

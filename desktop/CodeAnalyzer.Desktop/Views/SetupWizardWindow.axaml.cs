@@ -16,7 +16,11 @@ public partial class SetupWizardWindow : Window
     {
         InitializeComponent();
         DataContext = viewModel;
-        Loaded += async (_, _) => await viewModel.CheckAsync();
+        Loaded += async (_, _) =>
+        {
+            await viewModel.LoadCachedStatusAsync();
+            await viewModel.CheckAsync();
+        };
     }
 
     private void OnContinueClick(object? sender, RoutedEventArgs e) => Close();

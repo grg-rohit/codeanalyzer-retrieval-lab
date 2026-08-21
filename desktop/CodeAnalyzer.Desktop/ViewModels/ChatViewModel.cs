@@ -31,6 +31,7 @@ public partial class ChatViewModel : ObservableObject
     private readonly ISourceTextIndexRepository _sourceTextIndexRepository;
     private readonly IAppSettingsStore _settingsStore;
     private readonly ICredentialStore _credentialStore;
+    private readonly ILlmConfigurationStore _llmConfigurationStore;
     private readonly HttpClient _httpClient;
 
     private string? _repositoryId;
@@ -45,6 +46,7 @@ public partial class ChatViewModel : ObservableObject
         ISourceTextIndexRepository sourceTextIndexRepository,
         IAppSettingsStore settingsStore,
         ICredentialStore credentialStore,
+        ILlmConfigurationStore llmConfigurationStore,
         HttpClient httpClient)
     {
         _sessionRepository = sessionRepository;
@@ -53,6 +55,7 @@ public partial class ChatViewModel : ObservableObject
         _sourceTextIndexRepository = sourceTextIndexRepository;
         _settingsStore = settingsStore;
         _credentialStore = credentialStore;
+        _llmConfigurationStore = llmConfigurationStore;
         _httpClient = httpClient;
     }
 
@@ -60,7 +63,19 @@ public partial class ChatViewModel : ObservableObject
 
     public ObservableCollection<ChatMessageRecord> Messages { get; } = [];
 
+    // HasSelectedSession reads SelectedSession, but RelayCommand only
+    // re-evaluates CanExecute for properties explicitly listed here —
+    // without this, Rename/Archive/Delete get cached disabled at
+    // construction (SelectedSession is null then) and never re-enable, no
+    // matter what the user actually selects afterward. Real bug, found via
+    // real UI use — every prior test drove these commands directly via
+    // ExecuteAsync(), which bypasses the CanExecute gate a real click
+    // respects. SendCommand deliberately isn't listed here — CanSend no
+    // longer depends on SelectedSession (see its own comment).
     [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RenameCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ArchiveCommand))]
+    [NotifyCanExecuteChangedFor(nameof(DeletePermanentlyCommand))]
     private ChatSession? _selectedSession;
 
     partial void OnSelectedSessionChanged(ChatSession? value)
@@ -70,6 +85,7 @@ public partial class ChatViewModel : ObservableObject
     }
 
     [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(SendCommand))]
     private string _newMessageText = string.Empty;
 
     [ObservableProperty]
@@ -169,24 +185,45 @@ public partial class ChatViewModel : ObservableObject
         await ReloadSessionsAsync();
     }
 
-    private bool CanSend() => SelectedSession is not null && !IsSending && !string.IsNullOrWhiteSpace(NewMessageText);
+    // Deliberately does NOT require SelectedSession — the composer is
+    // always visible/usable (matches the reference chat UX this pane was
+    // redesigned after), so requiring a separate "New Chat" click first is
+    // a trap: nothing in the UI signals that requirement, and it silently
+    // disables Send with no visible reason. SendAsync below auto-starts a
+    // session instead when none is selected yet.
+    private bool CanSend() => !IsSending && !string.IsNullOrWhiteSpace(NewMessageText);
 
     [RelayCommand(CanExecute = nameof(CanSend))]
     private async Task SendAsync()
     {
-        if (SelectedSession is null || string.IsNullOrWhiteSpace(NewMessageText))
+        if (string.IsNullOrWhiteSpace(NewMessageText))
+            return;
+
+        if (SelectedSession is null)
+            await NewChatAsync();
+
+        // Still null means there's no repository open at all yet (NewChatAsync
+        // no-ops without one) — genuinely nothing to send a message into.
+        if (SelectedSession is null)
             return;
 
         var sessionId = SelectedSession.Id;
         var question = NewMessageText.Trim();
         NewMessageText = string.Empty;
 
-        Messages.Add(await _messageRepository.AddAsync(sessionId, "user", question, _snapshotId));
-
         IsSending = true;
         ChatMessageRecord? draft = null;
         try
         {
+            // Persisting the user's own message can throw too (found for
+            // real: a stale in-memory snapshot id no longer present in the
+            // database violates chat_messages' FK constraint) — this used
+            // to happen before the try/catch below, so a failure here
+            // silently vanished (AsyncRelayCommand swallows an unhandled
+            // fault by default) rather than showing anything or resetting
+            // IsSending, leaving Send looking permanently broken.
+            Messages.Add(await _messageRepository.AddAsync(sessionId, "user", question, _snapshotId));
+
             // ── Retrieval: graphify query (structural) + FTS5 (lexical) against
             // the active snapshot. Verified (see phases.md Phase 9) that these
             // catch different gaps — Graphify has no node at all for a string
@@ -257,15 +294,23 @@ public partial class ChatViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            // A retrieval or provider failure must never corrupt chat
-            // history — the user's question above is already persisted;
-            // record a visible failure as the reply instead of leaving it
-            // unanswered or crashing the app.
+            // A retrieval, provider, or persistence failure must never
+            // corrupt chat history or leave Send looking silently broken —
+            // record a visible failure as the reply instead.
             if (draft is not null)
                 Messages.Remove(draft);
 
-            Messages.Add(await _messageRepository.AddAsync(
-                sessionId, "assistant", $"Couldn't get a response: {ex.Message}", _snapshotId));
+            try
+            {
+                Messages.Add(await _messageRepository.AddAsync(
+                    sessionId, "assistant", $"Couldn't get a response: {ex.Message}", _snapshotId));
+            }
+            catch
+            {
+                // Persisting even the error reply failed — nothing more to
+                // do safely here. finally below still resets IsSending, so
+                // the UI doesn't get stuck disabled.
+            }
         }
         finally
         {
@@ -334,18 +379,20 @@ public partial class ChatViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Mirrors SettingsViewModel.BuildCurrentProvider() — reads Phase 6's
-    /// persisted settings/credentials fresh on every send, so a provider
-    /// change in Settings takes effect on the very next message. Returns
-    /// null when no model is configured, rather than guessing one.
+    /// Mirrors SettingsViewModel.BuildCurrentProvider() — reads Phase 6/10's
+    /// persisted settings/credentials/llm_configuration fresh on every
+    /// send, so a provider change in Settings takes effect on the very next
+    /// message. Returns null when no model is configured, rather than
+    /// guessing one.
     /// </summary>
     private async Task<(ILLMProvider Provider, string Model)?> BuildActiveProviderAsync()
     {
-        var model = await _settingsStore.GetAsync(AppSettingsKeys.SelectedModel);
-        if (string.IsNullOrWhiteSpace(model))
-            return null;
-
         var providerName = await _settingsStore.GetAsync(AppSettingsKeys.ActiveProvider) ?? "Ollama";
+
+        var config = await _llmConfigurationStore.GetAsync(providerName);
+        if (string.IsNullOrWhiteSpace(config?.ModelName))
+            return null;
+        var model = config.ModelName;
 
         ILLMProvider provider = providerName switch
         {
@@ -353,8 +400,7 @@ public partial class ChatViewModel : ObservableObject
                 _httpClient, await _credentialStore.GetAsync(CredentialKeys.OpenRouterApiKey) ?? string.Empty),
             "xAI" => new XaiProvider(
                 _httpClient, await _credentialStore.GetAsync(CredentialKeys.XaiApiKey) ?? string.Empty),
-            _ => new OllamaProvider(
-                _httpClient, await _settingsStore.GetAsync(AppSettingsKeys.OllamaBaseUrl) ?? "http://localhost:11434"),
+            _ => new OllamaProvider(_httpClient, config.Endpoint ?? "http://localhost:11434"),
         };
 
         return (provider, model);
