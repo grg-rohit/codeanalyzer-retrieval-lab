@@ -1,0 +1,47 @@
+{
+  "name": "codeanalyzer-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "next": "14.2.35",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "cytoscape": "3.29.2",
+    "cytoscape-cola": "2.5.1",
+    "cytoscape-dagre": "2.5.0",
+    "clsx": "2.1.1",
+    "tailwind-merge": "2.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "20.14.9",
+    "@types/react": "18.3.3",
+    "@types/react-dom": "18.3.0",
+    "@types/cytoscape": "3.21.4",
+    "typescript": "5.5.3",
+    "tailwindcss": "3.4.6",
+    "postcss": "8.5.26",
+    "autoprefixer": "10.4.19",
+    "eslint": "8.57.0",
+    "eslint-config-next": "14.2.35",
+    "@typescript-eslint/eslint-plugin": "8.67.0",
+    "@typescript-eslint/parser": "8.67.0",
+    "vitest": "1.6.1",
+    "@vitejs/plugin-react": "4.3.1",
+    "@testing-library/dom": "10.4.1",
+    "@testing-library/react": "16.0.0",
+    "@testing-library/jest-dom": "6.4.6",
+    "@testing-library/user-event": "14.5.2",
+    "@playwright/test": "1.62.1",
+    "jsdom": "24.1.0"
+  }
+}

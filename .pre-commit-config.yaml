@@ -1,0 +1,31 @@
+# Pre-commit hooks — run `pre-commit install` once per clone to enable.
+#
+# detect-secrets scans every staged file for things that look like secrets
+# (API keys, private keys, high-entropy strings, AWS/GitHub token patterns,
+# ...) and blocks the commit if it finds anything not already in the
+# baseline. This is a second, independent layer on top of this project's
+# own scanner (scanner/secrets.py), which only protects *scanned target
+# repositories* — this hook protects CodeAnalyzer's own repository.
+#
+# Setup:
+#   pip install pre-commit
+#   pre-commit install
+#
+# To accept a new false positive (or a genuinely non-secret high-entropy
+# string) into the baseline:
+#   detect-secrets scan --baseline .secrets.baseline
+#   git add .secrets.baseline
+
+repos:
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        args: ["--baseline", ".secrets.baseline"]
+        exclude: |
+          (?x)^(
+            packages/frontend/node_modules/.*|
+            packages/frontend/package-lock\.json|
+            .*\.lock|
+            .*/__pycache__/.*
+          )$
