@@ -12,6 +12,8 @@ namespace CodeAnalyzer.Desktop.ViewModels;
 
 public partial class SettingsViewModel : ObservableObject
 {
+    public const string AutoModelOption = "Auto";
+
     private readonly IAppSettingsStore _settingsStore;
     private readonly ICredentialStore _credentialStore;
     private readonly ILlmConfigurationStore _llmConfigurationStore;
@@ -36,11 +38,15 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty]
     private bool _isXaiSelected;
 
+    [ObservableProperty]
+    private bool _isGeminiSelected;
+
     partial void OnIsOllamaSelectedChanged(bool value)
     {
         if (!value) return;
         IsOpenRouterSelected = false;
         IsXaiSelected = false;
+        IsGeminiSelected = false;
         _ = LoadProviderStateAsync();
     }
 
@@ -49,6 +55,7 @@ public partial class SettingsViewModel : ObservableObject
         if (!value) return;
         IsOllamaSelected = false;
         IsXaiSelected = false;
+        IsGeminiSelected = false;
         _ = LoadProviderStateAsync();
     }
 
@@ -57,6 +64,16 @@ public partial class SettingsViewModel : ObservableObject
         if (!value) return;
         IsOllamaSelected = false;
         IsOpenRouterSelected = false;
+        IsGeminiSelected = false;
+        _ = LoadProviderStateAsync();
+    }
+
+    partial void OnIsGeminiSelectedChanged(bool value)
+    {
+        if (!value) return;
+        IsOllamaSelected = false;
+        IsOpenRouterSelected = false;
+        IsXaiSelected = false;
         _ = LoadProviderStateAsync();
     }
 
@@ -95,6 +112,7 @@ public partial class SettingsViewModel : ObservableObject
         IsOllamaSelected = provider == "Ollama";
         IsOpenRouterSelected = provider == "OpenRouter";
         IsXaiSelected = provider == "xAI";
+        IsGeminiSelected = provider == "Gemini";
 
         // The Is*Selected setters above only fire OnIs*Changed when the
         // value actually flips — the "Ollama" default case leaves
@@ -118,11 +136,11 @@ public partial class SettingsViewModel : ObservableObject
         var config = await _llmConfigurationStore.GetAsync(CurrentProviderName());
         OllamaBaseUrl = config?.Endpoint ?? "http://localhost:11434";
 
-        await RefreshAvailableModelsAsync();
+        await RefreshAvailableModelsAsync(config?.ModelName);
 
         Model = !string.IsNullOrWhiteSpace(config?.ModelName)
             ? config.ModelName
-            : AvailableModels.Count > 0 ? AvailableModels[0] : string.Empty;
+            : AutoModelOption;
     }
 
     /// <summary>
@@ -131,26 +149,37 @@ public partial class SettingsViewModel : ObservableObject
     /// saved API key first, so an empty/wrong key here just means an empty
     /// list (silent — TestConnectionAsync is where key errors get reported).
     /// </summary>
-    private async Task RefreshAvailableModelsAsync()
+    private async Task RefreshAvailableModelsAsync(string? modelToPreserve = null)
     {
         AvailableModels.Clear();
+        AvailableModels.Add(AutoModelOption);
         try
         {
             foreach (var m in await BuildCurrentProvider().GetModelsAsync())
-                AvailableModels.Add(m);
+            {
+                if (!AvailableModels.Contains(m))
+                    AvailableModels.Add(m);
+            }
 
-            ModelsHintText = AvailableModels.Count switch
+            if (!string.IsNullOrWhiteSpace(modelToPreserve) && !AvailableModels.Contains(modelToPreserve))
+                AvailableModels.Add(modelToPreserve);
+
+            var discoveredCount = AvailableModels.Count - 1;
+            ModelsHintText = discoveredCount switch
             {
                 0 => IsOllamaSelected
                     ? "No models found — pull one first, e.g. ollama pull llama3.1:8b"
-                    : "Could not list models yet — enter your API key and Test Connection, or type a model id.",
+                    : "Could not list models yet — enter your API key and Test Connection.",
                 1 => "1 model found.",
                 var n => $"{n} models found.",
             };
         }
         catch
         {
-            ModelsHintText = "Could not list models — type one manually.";
+            if (!string.IsNullOrWhiteSpace(modelToPreserve) && !AvailableModels.Contains(modelToPreserve))
+                AvailableModels.Add(modelToPreserve);
+
+            ModelsHintText = "Could not list models.";
         }
     }
 
@@ -158,9 +187,8 @@ public partial class SettingsViewModel : ObservableObject
     [RelayCommand]
     private async Task AutoPickModelAsync()
     {
-        await RefreshAvailableModelsAsync();
-        if (AvailableModels.Count > 0)
-            Model = AvailableModels[0];
+        await RefreshAvailableModelsAsync(Model);
+        Model = AutoModelOption;
     }
 
     private async Task LoadApiKeyForCurrentProviderAsync()
@@ -173,6 +201,7 @@ public partial class SettingsViewModel : ObservableObject
     {
         { IsOpenRouterSelected: true } => "OpenRouter",
         { IsXaiSelected: true } => "xAI",
+        { IsGeminiSelected: true } => "Gemini",
         _ => "Ollama",
     };
 
@@ -180,13 +209,17 @@ public partial class SettingsViewModel : ObservableObject
     {
         { IsOpenRouterSelected: true } => CredentialKeys.OpenRouterApiKey,
         { IsXaiSelected: true } => CredentialKeys.XaiApiKey,
+        { IsGeminiSelected: true } => CredentialKeys.GeminiApiKey,
         _ => null, // Ollama needs no credential — it's a local, unauthenticated API
     };
+
+    private bool IsHostedProviderSelected() => CurrentCredentialKey() is not null;
 
     private ILLMProvider BuildCurrentProvider() => this switch
     {
         { IsOpenRouterSelected: true } => new OpenRouterProvider(_httpClient, ApiKey),
         { IsXaiSelected: true } => new XaiProvider(_httpClient, ApiKey),
+        { IsGeminiSelected: true } => new GeminiProvider(_httpClient, ApiKey),
         _ => new OllamaProvider(_httpClient, OllamaBaseUrl),
     };
 
@@ -197,6 +230,13 @@ public partial class SettingsViewModel : ObservableObject
         TestResultText = "Testing…";
         try
         {
+            if (IsHostedProviderSelected() && string.IsNullOrWhiteSpace(ApiKey))
+            {
+                TestResultText = $"Enter a {CurrentProviderName()} API key first.";
+                ModelsHintText = "Enter an API key and Test Connection.";
+                return;
+            }
+
             var provider = BuildCurrentProvider();
             var result = await provider.TestConnectionAsync();
             if (!result.Success)
@@ -218,7 +258,7 @@ public partial class SettingsViewModel : ObservableObject
             // A verified connection is also the right moment to (re-)fetch
             // the model list — e.g. a hosted provider's key just became
             // valid, so its models are reachable for the first time.
-            await RefreshAvailableModelsAsync();
+            await RefreshAvailableModelsAsync(Model);
         }
         catch (Exception ex)
         {

@@ -80,10 +80,31 @@ public class OpenAiCompatibleProvider(
             return [];
 
         return data.EnumerateArray()
+            .Where(IncludeListedModel)
             .Select(m => m.TryGetProperty("id", out var id) ? id.GetString() : null)
             .Where(id => id is not null)
             .Select(id => id!)
             .ToList();
+    }
+
+    protected virtual bool IncludeListedModel(JsonElement model)
+    {
+        return SupportsTextModality(model, "input_modalities") &&
+               SupportsTextModality(model, "output_modalities");
+    }
+
+    private static bool SupportsTextModality(JsonElement model, string propertyName)
+    {
+        if (!model.TryGetProperty("architecture", out var architecture) ||
+            !architecture.TryGetProperty(propertyName, out var modalities) ||
+            modalities.ValueKind != JsonValueKind.Array)
+        {
+            return true;
+        }
+
+        return modalities.EnumerateArray().Any(modality =>
+            modality.ValueKind == JsonValueKind.String &&
+            modality.GetString() == "text");
     }
 
     public async IAsyncEnumerable<string> StreamChatAsync(
@@ -96,6 +117,7 @@ public class OpenAiCompatibleProvider(
                 model,
                 messages = messages.Select(m => new { role = m.Role, content = m.Content }),
                 stream = true,
+                max_tokens = 2048,
             }),
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);

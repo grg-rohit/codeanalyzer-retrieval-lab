@@ -1421,6 +1421,7 @@ Optional hosted providers:
 ```text
 OpenRouter
 xAI / Grok
+Google Gemini
 ```
 
 Hosted requests follow the same retrieval path as Ollama.
@@ -1437,10 +1438,21 @@ provider abstraction
         │
         ├── Ollama
         ├── OpenRouter
-        └── xAI
+        ├── xAI
+        └── Gemini
 ```
 
 No provider receives repository content unless the user has explicitly selected that hosted provider for inference.
+
+### Gemini — why it's a standalone implementation, not another OpenAiCompatibleProvider subclass
+
+OpenRouter and xAI both expose an OpenAI-compatible `/chat/completions` API (Bearer auth, `messages: [{role, content}]`, SSE `data: {choices:[{delta:{content}}]}`), so `OpenRouterProvider`/`XaiProvider` are thin subclasses of `OpenAiCompatibleProvider`. Gemini's API (`generativelanguage.googleapis.com/v1beta`) has none of that shape: the API key is a `?key=` query parameter (not a header), chat history is `contents: [{role, parts:[{text}]}]` with roles `"user"`/`"model"` (not `"assistant"`), there's no `"system"` role in that array at all — a leading system message goes into a separate `systemInstruction` field — and streaming is `POST /models/{model}:streamGenerateContent?alt=sse` returning SSE frames shaped as `candidates[0].content.parts[].text`. `GeminiProvider` is implemented standalone (same pattern as `OllamaProvider`), mapping `ChatMessage.Role == "system"` to `systemInstruction` and `"assistant"` to `"model"` before building the request.
+
+**Verified against Google's real, live API (not assumed from docs alone — the same discipline that caught OpenRouter/xAI's wrong key-check endpoint earlier):** a garbage API key against the real `/v1beta/models` endpoint returned HTTP 400 with `INVALID_ARGUMENT`/`API_KEY_INVALID` — Gemini uses 400 for a bad key, not 401/403 like every other provider here. `TestConnectionAsync` checks for `HttpStatusCode.BadRequest` specifically for this reason; using the generic "non-success = ProviderError" fallback the other providers use would have misclassified every bad-key case as a generic provider error instead of `BadKey`.
+
+**Deliberately did not** follow an external spec's suggested `ILlmProvider` interface (`CheckConnectionAsync()`, `GetProviderInfoAsync()`, `GetAvailableModelsAsync()`, `StreamChatAsync(ChatRequest)`, `GenerateEmbeddingAsync()`) — same reasoning as the earlier Ollama version-resilience addendum: the current interface (`TestConnectionAsync`, `GetVersionAsync`, `GetModelsAsync`, `StreamChatAsync(model, messages, ct)`) already exists, is already tested, and every caller already uses those names; renaming for terminology-matching alone is pure churn. No `GenerateEmbeddingAsync()` either — there's still no embeddings feature (Phase 9 deferred it), so the method would have nothing to call it.
+
+**Known gap:** no real Gemini API key was available/spent to verify a full streamed chat response — `TestConnectionAsync`'s bad-key path and `GetModelsAsync`'s failure path are verified against the real live endpoint, but `StreamChatAsync` producing real tokens from a real Gemini model has not been observed, same honest gap as OpenRouter/xAI have had since Phase 6.
 
 ---
 

@@ -21,6 +21,7 @@ public partial class MainWindow : Window
 
     private bool _isGraphPaneVisible = true;
     private GridLength _lastGraphColumnWidth = new(1, GridUnitType.Star);
+    private GridLength _lastGraphSplitterColumnWidth = new(5);
     private GridLength _lastChatColumnWidthBeforeGraphHidden = new(360);
 
     /// <summary>Design-time/XAML-tooling only — actual runtime always uses the other constructor.</summary>
@@ -110,18 +111,22 @@ public partial class MainWindow : Window
     private void OnToggleGraphPane(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         var graphColumn = RootGrid.ColumnDefinitions[2];
+        var graphSplitterColumn = RootGrid.ColumnDefinitions[3];
         var chatColumn = RootGrid.ColumnDefinitions[4];
 
         if (_isGraphPaneVisible)
         {
             _lastGraphColumnWidth = graphColumn.Width;
+            _lastGraphSplitterColumnWidth = graphSplitterColumn.Width;
             _lastChatColumnWidthBeforeGraphHidden = chatColumn.Width;
 
             graphColumn.MinWidth = 0;
             graphColumn.Width = new GridLength(0);
+            graphSplitterColumn.Width = new GridLength(0);
             chatColumn.MinWidth = 0;
             chatColumn.Width = new GridLength(1, GridUnitType.Star);
 
+            GraphSplitter.IsVisible = false;
             ToggleGraphButton.Content = "⛶ Show Graph";
             ToolTip.SetTip(ToggleGraphButton, "Show the graph pane again");
         }
@@ -129,9 +134,11 @@ public partial class MainWindow : Window
         {
             graphColumn.Width = _lastGraphColumnWidth;
             graphColumn.MinWidth = 200;
+            graphSplitterColumn.Width = _lastGraphSplitterColumnWidth;
             chatColumn.Width = _lastChatColumnWidthBeforeGraphHidden;
             chatColumn.MinWidth = 280;
 
+            GraphSplitter.IsVisible = true;
             ToggleGraphButton.Content = "⛶ Hide Graph";
             ToolTip.SetTip(ToggleGraphButton, "Hide the graph pane and expand chat");
         }
