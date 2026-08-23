@@ -1,0 +1,91 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace CodeAnalyzer.Research.Embeddings;
+
+public sealed record CodeChunk(string FilePath, int StartLine, int EndLine, string Text);
+
+/// <summary>
+/// Deliberately simple, line-based chunking with a small overlap — no AST
+/// awareness, no token-aware splitting. The spec's own instruction for the
+/// vector baseline is "do not over-engineer"; this is the minimal chunker
+/// needed to produce something embeddable, not a production strategy.
+/// </summary>
+public static class CodeChunker
+{
+    private const int ChunkLines = 40;
+    private const int OverlapLines = 5;
+
+    private static readonly HashSet<string> IndexableExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".cs", ".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".go", ".rs", ".cpp", ".c", ".h", ".rb", ".php",
+    };
+
+    private static readonly HashSet<string> ExcludedDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bin", "obj", "node_modules", ".git", "dist", "build", "venv", ".venv", "__pycache__", "graphify-out",
+    };
+
+    public static IEnumerable<CodeChunk> ChunkRepository(string repositoryPath)
+    {
+        foreach (var file in EnumerateFiles(repositoryPath))
+        {
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(file);
+            }
+            catch (IOException)
+            {
+                continue;
+            }
+
+            var relativePath = Path.GetRelativePath(repositoryPath, file);
+            for (var start = 0; start < lines.Length; start += ChunkLines - OverlapLines)
+            {
+                var end = Math.Min(start + ChunkLines, lines.Length);
+                var text = string.Join('\n', lines[start..end]);
+                if (!string.IsNullOrWhiteSpace(text))
+                    yield return new CodeChunk(relativePath, start + 1, end, text);
+
+                if (end == lines.Length)
+                    break;
+            }
+        }
+    }
+
+    private static IEnumerable<string> EnumerateFiles(string root)
+    {
+        var stack = new Stack<string>();
+        stack.Push(root);
+
+        while (stack.Count > 0)
+        {
+            var dir = stack.Pop();
+            IEnumerable<string> subDirectories;
+            IEnumerable<string> files;
+            try
+            {
+                subDirectories = Directory.EnumerateDirectories(dir);
+                files = Directory.EnumerateFiles(dir);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                continue;
+            }
+
+            foreach (var subDirectory in subDirectories)
+            {
+                if (!ExcludedDirectoryNames.Contains(Path.GetFileName(subDirectory)))
+                    stack.Push(subDirectory);
+            }
+
+            foreach (var file in files)
+            {
+                if (IndexableExtensions.Contains(Path.GetExtension(file)))
+                    yield return file;
+            }
+        }
+    }
+}
