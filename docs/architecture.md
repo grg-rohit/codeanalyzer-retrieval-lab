@@ -1,6 +1,6 @@
 # CodeAnalyzer — Architecture
 
-> Status: **design target** — nothing below is built yet except Graphify and Ollama, which already run standalone on this machine.
+> Status: **implemented architecture with active refinements**. The desktop app, Graphify orchestration, SQLite persistence, repository chat, source-text FTS retrieval, and LLM provider abstraction are built. This document remains the source of truth for current structure plus explicitly marked future work.
 >
 > The previous Docker/FastAPI/Postgres/Neo4j platform is retired. See [old-architecture.md](old-architecture.md) for what it was and why it was replaced.
 >
@@ -53,10 +53,11 @@ The desktop app invokes Graphify as a normal native subprocess and caches the re
 
 [Ollama](https://ollama.com) provides local LLM inference over its HTTP API.
 
-The application may also support:
+The application supports:
 
 * OpenRouter
 * Grok / xAI direct
+* Google Gemini
 
 Provider-specific behavior is hidden behind a common application abstraction.
 
@@ -230,7 +231,7 @@ The new design therefore delegates graph construction to Graphify rather than re
 │   │     Graphify     │             │      LLM provider       │             │
 │   │                  │             │                         │             │
 │   │ extract          │             │ Ollama / OpenRouter /   │             │
-│   │ cluster-only     │             │ xAI                     │             │
+│   │ cluster-only     │             │ xAI / Gemini            │             │
 │   │ query / update   │             └─────────────────────────┘             │
 │   └────────┬─────────┘                                                     │
 │            │                                                               │
@@ -895,6 +896,17 @@ user manually chooses Update or Rebuild. Documented here deliberately, not
 silently missing — matches this document's own "exact fingerprint
 implementation can evolve later" allowance under Snapshot invalidation.
 
+### Collapsible panes
+
+The repository pane and the graph pane can each be hidden independently (`OnToggleRepositoryPane`/
+`OnToggleGraphPane` in `MainWindow.axaml.cs`), so the chat pane can expand to fill the freed space —
+requested directly ("show graph or hide graph button preferably inside chat... the whole chat session
+can be expanded"). Implemented by manipulating `RootGrid.ColumnDefinitions` widths directly in
+code-behind rather than through bindings, because `ColumnDefinition` elements don't participate in
+Avalonia's XAML name scope — the `Grid` itself needs `x:Name="RootGrid"` and its columns are addressed
+by index. This is purely a presentation toggle: it has no effect on `RepositoryIndexState`, snapshot
+selection, or any Graphify call.
+
 ---
 
 ## Persistent chat model
@@ -1035,6 +1047,32 @@ timeout (unaffected by the shared client's ceiling either way). `GetModelsAsync`
 `OllamaProvider` and `OpenAiCompatibleProvider` got the same explicit 10-second bound added, since
 listing models is metadata-only (no model load) and should still fail fast. Re-verified: the same real
 exchange completed in 5.3 seconds once the model was warm.
+
+### Stale `CanExecute` (bug found via real UI use, not test harnesses)
+
+Every chat command that gates on `SelectedSession` (`RenameCommand`, `ArchiveCommand`,
+`DeletePermanentlyCommand`) and on `NewMessageText`/`IsSending` (`SendCommand`) went permanently
+disabled from app launch onward in the real running app — invisible to every harness test up to that
+point, because those tests all called `SomeCommand.ExecuteAsync()` directly, which bypasses the
+`CanExecute` gate a real click respects. Root cause: `CommunityToolkit.Mvvm`'s `[RelayCommand]` only
+re-evaluates `CanExecute` for properties carrying an explicit
+`[NotifyCanExecuteChangedFor(nameof(SomeCommand))]` — `_selectedSession` and `_newMessageText` lacked
+it, so each command's `CanExecute` was cached from its value at construction (`null`/empty) and never
+re-ran no matter what the user later selected or typed. Fixed in `ChatViewModel.cs` (see its own
+comments at the `_selectedSession`/`_newMessageText`/`_isSending` property declarations); re-verified
+by checking `CanExecute()` transitions directly, not just `ExecuteAsync()` success, this time. The
+same pattern was applied proactively (not discovered the hard way a second time) throughout the
+research module's `ResearchChatViewModel`/`MainWindowViewModel` — see
+[research-methodology.md](research-methodology.md).
+
+While fixing this, `SendAsync`'s precondition changed too: `CanSend()` no longer requires
+`SelectedSession is not null` — the composer is always usable, and `SendAsync` auto-starts a new
+session via `NewChatAsync()` when none is selected yet, rather than silently disabling Send with no
+visible reason for why. The message-persist call also moved inside `SendAsync`'s own try/catch (with
+a nested try/catch around the error-reply persist itself), since it previously ran before the
+try/catch — a real failure there (a stale snapshot ID after a database reset, violating a foreign key)
+was silently swallowed by `AsyncRelayCommand`'s default unhandled-fault behavior, leaving `IsSending`
+stuck `true` with no visible error.
 
 Initial retrieval should prioritize graph structure and deterministic search.
 
@@ -1258,7 +1296,8 @@ ILLMProvider
     │
     ├── OllamaProvider
     ├── OpenRouterProvider
-    └── XaiProvider
+    ├── XaiProvider
+    └── GeminiProvider
 ```
 
 Actual interface (`ILLMProvider`):
@@ -1298,8 +1337,8 @@ This keeps chat orchestration provider-neutral.
 `ILLMProvider.GetVersionAsync()` returns the provider's own runtime version when it has one:
 meaningful for `OllamaProvider` (`GET {baseUrl}/api/version`, a local, independently-upgradeable
 service), and always `null` for hosted providers (`OpenAiCompatibleProvider` and its
-`OpenRouterProvider`/`XaiProvider` subclasses) — a hosted API has no client-visible "version" to
-report, so there's nothing to compare.
+`OpenRouterProvider`/`XaiProvider` subclasses, plus standalone `GeminiProvider`) — a hosted API has
+no client-visible "version" to report, so there's nothing to compare.
 
 `OllamaCompatibility.CheckCompatibility(detectedVersion)` (`Services/Providers/OllamaCompatibility.cs`)
 compares a detected Ollama version against `MinSupportedVersion` (currently `0.4.0`) and returns a
@@ -1327,7 +1366,7 @@ Each provider remembers its own model and endpoint independently:
 
 ```sql
 CREATE TABLE llm_configuration (
-    provider TEXT PRIMARY KEY,      -- 'Ollama' | 'OpenRouter' | 'xAI'
+    provider TEXT PRIMARY KEY,      -- 'Ollama' | 'OpenRouter' | 'xAI' | 'Gemini'
     model_name TEXT,
     endpoint TEXT,                  -- Ollama's base URL only; null for hosted providers (fixed URLs)
     last_verified_at TEXT
@@ -1344,29 +1383,37 @@ where it was.
 
 `SettingsViewModel.TestConnectionAsync` also now calls `provider.GetVersionAsync()` (surfacing an
 Ollama compatibility warning inline in Settings, not just the setup wizard). The Settings window's
-Model field is an `AutoCompleteBox` (suggestions from `AvailableModels`, always still free-text-
-editable, since a freshly-released model may not appear in a list yet). **Deliberately no
-embedding-model selector**: that would be UI for a feature (Phase 9's deferred embeddings) that
-doesn't exist — matches this doc's "don't design for hypothetical future requirements."
+Model field is a `ComboBox`, not free text. Its first option is always `Auto`; the remaining options
+come from the selected provider's `GetModelsAsync()` result after provider-specific filtering removes
+models that are known not to work for text chat. **Deliberately no embedding-model selector**: that
+would be UI for a feature (Phase 9's deferred embeddings) that doesn't exist — matches this doc's
+"don't design for hypothetical future requirements."
 
-**Model discovery is automatic, not gated behind Test Connection.** `RefreshAvailableModelsAsync()`
-runs the moment a provider is selected (`OnIsOllamaSelectedChanged`/etc. → `LoadProviderStateAsync`) —
-Ollama needs no credential, so there's no reason to make the user click Test Connection first just to
-see what models it has. Hosted providers still need a saved key before their model list is reachable;
-until then the list is silently empty (not an error — `TestConnectionAsync` is where key problems get
-reported) and re-fetches automatically the moment Test Connection succeeds. `ModelsHintText` reports
-what happened ("3 models found.", "No models found — pull one first: ollama pull llama3.1:8b", "Could
-not list models — type one manually.") instead of a static instruction that was accurate for neither
-case. If nothing has ever been explicitly saved for a provider, `LoadProviderStateAsync` auto-picks
-the first discovered model rather than leaving the field blank — a previously-saved choice is never
-overwritten by this. An explicit "Auto" button next to the Model field (`AutoPickModelCommand`,
-Ollama only) re-triggers the same pick on demand.
+**Model discovery is automatic, but provider-aware.** `RefreshAvailableModelsAsync()` runs the moment a
+provider is selected (`OnIsOllamaSelectedChanged`/etc. → `LoadProviderStateAsync`) and again after a
+successful Test Connection. Ollama needs no credential, so it can list local models immediately.
+Hosted providers use the API key currently typed into Settings, not a local dependency check and not
+only a previously saved key. If a hosted provider is selected and the API key box is empty,
+`TestConnectionAsync` fails early with a clear "Enter a ... API key first" message. `ModelsHintText`
+reports what happened ("3 models found.", "No models found — pull one first: ollama pull llama3.1:8b",
+"Could not list models.") instead of a static instruction.
 
-**Verified:** real round-trip — saved distinct models for Ollama (`llama3.1:8b`) and OpenRouter
-(`openai/gpt-4o`), confirmed `xAI` (never saved) returns null rather than a stale row, confirmed
-`MarkVerifiedAsync` stamps `last_verified_at` without touching `model_name`, and — the actual bug
-this fixes — confirmed switching `SettingsViewModel` between Ollama → OpenRouter → back to Ollama
-reloads each provider's own remembered model rather than clobbering it.
+`AutoPickModelCommand` is available for every provider and stores the literal `Auto` sentinel. During
+chat send, `ChatViewModel.BuildActiveProviderAsync()` resolves `Auto` against the provider's current
+model list and uses the first available model. If a previously saved concrete model no longer appears
+in the current provider list, the same fallback is used instead of sending a stale model id and
+surfacing a late 404/400 provider error.
+
+**Model filtering:** Gemini exposes only models whose `supportedGenerationMethods` include
+`generateContent`; OpenRouter exposes only text-capable `:free` models to avoid listing paid models
+that fail with 402 on no-credit keys; xAI/OpenAI-compatible providers exclude non-text models when
+provider metadata exposes input/output modalities.
+
+**Verified:** real round-trip — saved distinct models for Ollama (`llama3.1:8b`) and OpenRouter,
+confirmed `xAI` (never saved) returns null rather than a stale row, confirmed `MarkVerifiedAsync`
+stamps `last_verified_at` without touching `model_name`, confirmed switching `SettingsViewModel`
+between providers reloads each provider's own remembered model rather than clobbering it, and
+confirmed Gemini/OpenRouter can produce streamed answers through the current provider abstraction.
 
 ### Dependency status caching (`app_dependencies`)
 
@@ -1452,7 +1499,21 @@ OpenRouter and xAI both expose an OpenAI-compatible `/chat/completions` API (Bea
 
 **Deliberately did not** follow an external spec's suggested `ILlmProvider` interface (`CheckConnectionAsync()`, `GetProviderInfoAsync()`, `GetAvailableModelsAsync()`, `StreamChatAsync(ChatRequest)`, `GenerateEmbeddingAsync()`) — same reasoning as the earlier Ollama version-resilience addendum: the current interface (`TestConnectionAsync`, `GetVersionAsync`, `GetModelsAsync`, `StreamChatAsync(model, messages, ct)`) already exists, is already tested, and every caller already uses those names; renaming for terminology-matching alone is pure churn. No `GenerateEmbeddingAsync()` either — there's still no embeddings feature (Phase 9 deferred it), so the method would have nothing to call it.
 
-**Known gap:** no real Gemini API key was available/spent to verify a full streamed chat response — `TestConnectionAsync`'s bad-key path and `GetModelsAsync`'s failure path are verified against the real live endpoint, but `StreamChatAsync` producing real tokens from a real Gemini model has not been observed, same honest gap as OpenRouter/xAI have had since Phase 6.
+**Verified:** Gemini model discovery is filtered to `generateContent` models and real streamed chat
+responses have been observed with a valid Gemini API key. Earlier 404 failures were traced to models
+listed by `/models` that were not valid for `streamGenerateContent`; filtering by
+`supportedGenerationMethods` keeps those out of Settings and Auto selection.
+
+### Streaming reliability
+
+All providers use streaming responses, but the app now guards against two common failure modes:
+
+* explicit output budgets are sent with each request (`num_predict = 2048` for Ollama, `max_tokens =
+  2048` for OpenRouter/xAI, and `maxOutputTokens = 2048` for Gemini) so providers do not fall back to
+  unexpectedly tiny defaults;
+* if a provider throws after some chunks have already streamed, `ChatViewModel.SendAsync` preserves
+  the partial assistant draft and appends a visible "[Response stopped early: ...]" note instead of
+  deleting the answer and replacing it with only "Couldn't get a response".
 
 ---
 
@@ -1778,6 +1839,7 @@ The Avalonia application owns:
 * Ollama
 * OpenRouter
 * xAI
+* Gemini
 * provider/model selection
 * connection testing
 * secure secret storage
@@ -2195,7 +2257,7 @@ Snapshots referenced by historical chat messages should not be silently removed 
 │          │                   │               Provider Abstraction │
 │          ▼                   │                  │      │      │    │
 │   ┌─────────────────────┐    │                  ▼      ▼      ▼    │
-│   │ Cached artifacts    │────┘              Ollama OpenRouter xAI │
+│   │ Cached artifacts    │────┘          Ollama OpenRouter xAI Gemini │
 │   │                     │                                       │
 │   │ graph.json          │                                       │
 │   │ graph.html          │                                       │

@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>CodeAnalyzer.Research</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      A real Avalonia UI, matching the product app's visual style and MVVM
+      pattern (CommunityToolkit.Mvvm) per the user's request — but still no
+      ProjectReference to CodeAnalyzer.Desktop: its GraphifyService/
+      OllamaProvider carry product-specific concerns (Postgres/DSN handling,
+      multi-source merge) this tool doesn't need. "Do not replace Graphify"
+      is honored by still shelling out to the real `graphify` CLI (see
+      Retrieval/GraphifyRunner.cs) — just via a smaller, research-scoped
+      wrapper instead of reusing the product's class.
+    -->
+    <PackageReference Include="Avalonia" Version="12.1.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.1" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.1" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.11" />
+    <!--
+      Verified directly on this machine before adding: LoadExtension("vec0"),
+      CREATE VIRTUAL TABLE ... USING vec0(... distance_metric=cosine), and a
+      MATCH-based KNN query all work correctly with real vectors (confirmed
+      cosine distance ~0 for a near-identical vector, ~1.0 for an orthogonal
+      one). Alpha-versioned and the upstream sqlite-vec project has an open,
+      unresolved GitHub issue asking for official .NET support — this NuGet
+      package is a third-party wrapper, not maintainer-blessed, so pin the
+      exact version and re-verify before ever bumping it.
+    -->
+    <PackageReference Include="sqlite-vec" Version="0.1.7-alpha.2.1" />
+    <!--
+      Verified directly on this machine before adding: Index.CreateDefault +
+      AddWithIds + Search against real vectors (identical -> ~0 distance,
+      orthogonal -> the expected squared-L2 value). Windows x64 only in this
+      version (native wrapper is C++/CMake-built); no reported vulnerable
+      transitive dependencies at time of adding.
+    -->
+    <PackageReference Include="FaissNet" Version="1.1.0" />
+    <!--
+      The real, official LangChain.NET vector store (not a hand-rolled
+      substitute) — verified directly: SqLiteVectorDatabase(":memory:", ...)
+      + GetOrCreateCollectionAsync + AddAsync/SearchAsync round-trips real
+      vectors and metadata correctly. Deliberately kept despite two
+      transitive vulnerabilities (Microsoft.SemanticKernel.Core critical
+      CVE-2026-25592, an unpatched SQLitePCLRaw high-severity CVE-2025-6965)
+      after reviewing both: the vulnerable code paths (SessionsPythonPlugin
+      file operations; adversarial aggregate SQL) are never reachable
+      through how this tool uses the package. Re-review this comment if
+      LangChain.Databases.Sqlite is ever used beyond simple local vector
+      add/search.
+    -->
+    <PackageReference Include="LangChain.Databases.Sqlite" Version="0.17.0" />
+  </ItemGroup>
+</Project>

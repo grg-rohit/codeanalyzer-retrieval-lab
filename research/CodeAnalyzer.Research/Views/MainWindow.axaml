@@ -1,0 +1,300 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels"
+        xmlns:persistence="clr-namespace:CodeAnalyzer.Research.Persistence"
+        mc:Ignorable="d" d:DesignWidth="1300" d:DesignHeight="800"
+        x:Class="CodeAnalyzer.Research.Views.MainWindow"
+        x:DataType="vm:MainWindowViewModel"
+        Title="CodeAnalyzer Research - Graph RAG vs Vector RAG"
+        Width="1300" Height="800"
+        MinWidth="1000" MinHeight="640">
+
+    <Window.Resources>
+        <SolidColorBrush x:Key="AppBackground" Color="#0F1117" />
+        <SolidColorBrush x:Key="PanelBackground" Color="#15181F" />
+        <SolidColorBrush x:Key="CardBackground" Color="#1B1F27" />
+        <SolidColorBrush x:Key="BorderMuted" Color="#323644" />
+        <SolidColorBrush x:Key="GraphAccent" Color="#9B5CFF" />
+        <SolidColorBrush x:Key="VectorAccent" Color="#2F9BFF" />
+
+        <!-- One card template, reused for both the Graph and Vector side of each turn. -->
+        <DataTemplate x:Key="AnswerCardTemplate" x:DataType="vm:AnswerViewModel">
+            <Border Background="{StaticResource CardBackground}" CornerRadius="10" Padding="12">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="{Binding MethodLabel}" FontWeight="SemiBold" FontSize="13" />
+                    <TextBlock Text="{Binding MetricsDisplay}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
+                    <TextBlock Text="files touched:" FontSize="11" Opacity="0.5" Margin="0,2,0,0" />
+                    <TextBlock Text="{Binding SourcesDisplay}" TextWrapping="Wrap" FontSize="11" Opacity="0.65" />
+                    <TextBlock Text="{Binding Answer}" TextWrapping="Wrap" FontSize="12" Margin="0,4,0,0" />
+
+                    <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,6,0,0">
+                        <TextBlock Text="Score:" FontSize="11" Opacity="0.7" VerticalAlignment="Center" />
+                        <Button Content="0" CommandParameter="0" Command="{Binding SetScoreCommand}" Classes="icon" FontSize="11" />
+                        <Button Content="1" CommandParameter="1" Command="{Binding SetScoreCommand}" Classes="icon" FontSize="11" />
+                        <Button Content="2" CommandParameter="2" Command="{Binding SetScoreCommand}" Classes="icon" FontSize="11" />
+                        <Button Content="3" CommandParameter="3" Command="{Binding SetScoreCommand}" Classes="icon" FontSize="11" />
+                        <TextBlock Text="{Binding Score, StringFormat='Scored: {0}'}"
+                                   IsVisible="{Binding Score, Converter={x:Static ObjectConverters.IsNotNull}}"
+                                   FontSize="11" Opacity="0.7" VerticalAlignment="Center" Margin="4,0,0,0" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+    </Window.Resources>
+
+    <Window.Styles>
+        <Style Selector="TextBlock.sectionTitle">
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Opacity" Value="0.85" />
+            <Setter Property="Margin" Value="0,10,0,2" />
+        </Style>
+        <Style Selector="Button">
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="12,9" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Background" Value="#242832" />
+        </Style>
+        <Style Selector="Button.primary">
+            <Setter Property="Background" Value="#2E62D4" />
+        </Style>
+        <Style Selector="Button.ghost">
+            <Setter Property="Background" Value="#1D212A" />
+        </Style>
+        <Style Selector="Button.icon">
+            <Setter Property="Width" Value="30" />
+            <Setter Property="Height" Value="30" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="FontSize" Value="14" />
+        </Style>
+        <Style Selector="TextBox">
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Background" Value="#11141B" />
+            <Setter Property="BorderBrush" Value="#333849" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,8" />
+        </Style>
+        <Style Selector="ListBoxItem">
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Margin" Value="0,2" />
+            <Setter Property="Padding" Value="10,7" />
+        </Style>
+        <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+            <Setter Property="Background" Value="#2A2E38" />
+        </Style>
+        <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter">
+            <Setter Property="Background" Value="#20242D" />
+        </Style>
+    </Window.Styles>
+
+    <Grid Background="{StaticResource AppBackground}" ColumnDefinitions="360,*">
+
+        <!-- ── Setup (left) ── -->
+        <Border Grid.Column="0" Background="{StaticResource PanelBackground}" Padding="20,18">
+            <ScrollViewer>
+                <StackPanel Spacing="8">
+                    <TextBlock Text="Research" FontSize="20" FontWeight="Bold" />
+
+                    <TextBlock Text="Repository" Classes="sectionTitle" />
+                    <Button Content="Select Folder…" Command="{Binding SelectRepositoryCommand}" Classes="ghost" HorizontalAlignment="Stretch" />
+                    <TextBlock Text="{Binding RepositoryPathDisplay}" TextWrapping="Wrap" FontSize="12" Opacity="0.65" />
+
+                    <Border Height="1" Background="{StaticResource BorderMuted}" Opacity="0.8" Margin="0,10,0,0" />
+
+                    <TextBlock Text="Answer model" Classes="sectionTitle" />
+                    <TextBlock Text="Writes both the Graph and Vector answer for every turn, so the comparison is never confounded by different LLMs."
+                               TextWrapping="Wrap" FontSize="11" Opacity="0.55" Margin="0,0,0,4" />
+                    <RadioButton Content="Ollama" GroupName="AnswerProvider" IsChecked="{Binding IsOllamaAnswerSelected}" />
+                    <RadioButton Content="Gemini" GroupName="AnswerProvider" IsChecked="{Binding IsGeminiAnswerSelected}" />
+                    <RadioButton Content="OpenRouter" GroupName="AnswerProvider" IsChecked="{Binding IsOpenRouterAnswerSelected}" />
+                    <RadioButton Content="xAI" GroupName="AnswerProvider" IsChecked="{Binding IsXaiAnswerSelected}" />
+                    <TextBox Text="{Binding AnswerModel}" PlaceholderText="model name" Margin="0,6,0,0" />
+                    <TextBox Text="{Binding AnswerApiKey}" PlaceholderText="API key" PasswordChar="•"
+                             IsVisible="{Binding !IsOllamaAnswerSelected}" Margin="0,6,0,0" />
+                    <Button Content="Test Connection" Command="{Binding TestAnswerConnectionCommand}"
+                            IsEnabled="{Binding !IsTestingAnswerConnection}" Classes="ghost"
+                            IsVisible="{Binding !IsOllamaAnswerSelected}" HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <TextBlock Text="{Binding AnswerConnectionStatus}" TextWrapping="Wrap" FontSize="11" Opacity="0.7" />
+
+                    <TextBlock Text="Embedding model (Vector RAG only)" Classes="sectionTitle" />
+                    <TextBox Text="{Binding EmbeddingModel}" />
+
+                    <TextBlock Text="Vector backend" Classes="sectionTitle" />
+                    <RadioButton Content="In-memory (exact, no extra dependency)" GroupName="VectorBackend"
+                                 IsChecked="{Binding IsInMemoryBackendSelected}" />
+                    <RadioButton Content="sqlite-vec (real ANN index)" GroupName="VectorBackend"
+                                 IsChecked="{Binding IsSqliteVecBackendSelected}" />
+                    <RadioButton Content="FAISS" GroupName="VectorBackend"
+                                 IsChecked="{Binding IsFaissBackendSelected}" />
+                    <RadioButton Content="LangChain (SQLite-backed)" GroupName="VectorBackend"
+                                 IsChecked="{Binding IsLangChainBackendSelected}" />
+
+                    <Border Height="1" Background="{StaticResource BorderMuted}" Opacity="0.8" Margin="0,10,0,0" />
+
+                    <TextBlock Text="{Binding IndexStatusText}" TextWrapping="Wrap" FontSize="12" FontWeight="SemiBold" Margin="0,10,0,0" />
+                    <Button Content="Index Repository" Command="{Binding IndexRepositoryCommand}" Classes="primary"
+                            HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <TextBox Text="{Binding ProgressLog}"
+                             IsVisible="{Binding IsIndexing}"
+                             IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                             FontFamily="Consolas,monospace" FontSize="10"
+                             Height="140" VerticalContentAlignment="Top" Margin="0,6,0,0" />
+
+                    <Button Content="Open Graphify" Command="{Binding OpenGraphifyCommand}" Classes="ghost"
+                            HorizontalAlignment="Stretch" Margin="0,10,0,0" />
+                    <Button Content="Load Benchmark…" Command="{Binding LoadBenchmarkCommand}" Classes="ghost"
+                            HorizontalAlignment="Stretch" Margin="0,6,0,0" />
+                    <Button Content="Export Comparison Report…" Command="{Binding ExportReportCommand}" Classes="ghost"
+                            HorizontalAlignment="Stretch" Margin="0,6,0,0" />
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <!-- ── Chat (right) ── -->
+        <Grid Grid.Column="1" RowDefinitions="Auto,Auto,140,*,Auto" Margin="20,18" x:DataType="vm:MainWindowViewModel">
+
+            <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,14">
+                <TextBlock Grid.Column="0" Text="Chat" FontWeight="SemiBold" FontSize="18" VerticalAlignment="Center" />
+                <ToggleButton Grid.Column="1" Content="Stats" IsChecked="{Binding Chat.IsStatsVisible}" Classes="ghost" />
+            </Grid>
+
+            <Button Grid.Row="1" Content="＋  New Chat" Command="{Binding Chat.NewChatCommand}"
+                    HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                    Padding="12,9" Margin="0,0,0,8" CornerRadius="8"
+                    Background="#1F232C" BorderThickness="0" />
+
+            <StackPanel Grid.Row="2" Spacing="6" Margin="0,0,0,10">
+                <ListBox ItemsSource="{Binding Chat.Sessions}"
+                         SelectedItem="{Binding Chat.SelectedSession}"
+                         Background="Transparent" BorderThickness="0" Padding="0" MaxHeight="90">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate x:DataType="persistence:ChatSessionSummary">
+                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontSize="13" />
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                    <TextBox Grid.Column="0" Text="{Binding Chat.RenameText}" FontSize="12" />
+                    <Button Grid.Column="1" Content="Rename" Command="{Binding Chat.RenameCommand}" Classes="ghost" />
+                    <Button Grid.Column="2" Content="Delete" Command="{Binding Chat.DeleteCommand}" Classes="ghost" />
+                </Grid>
+            </StackPanel>
+
+            <!-- Turn transcript, or the real Stats panel, toggled — never both. -->
+            <Grid Grid.Row="3">
+                <StackPanel IsVisible="{Binding !Chat.IsIndexed}"
+                            VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="6" MaxWidth="280">
+                    <TextBlock Text="💬" FontSize="26" HorizontalAlignment="Center" Opacity="0.6" />
+                    <TextBlock Text="Select a repository and click Index Repository, then ask a question."
+                               TextAlignment="Center" TextWrapping="Wrap" FontSize="14" Opacity="0.55" />
+                </StackPanel>
+
+                <!-- Turns -->
+                <ScrollViewer IsVisible="{Binding Chat.IsIndexed}">
+                    <ScrollViewer.IsVisible>
+                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                            <Binding Path="Chat.IsIndexed" />
+                            <Binding Path="Chat.IsStatsVisible" Converter="{x:Static BoolConverters.Not}" />
+                        </MultiBinding>
+                    </ScrollViewer.IsVisible>
+                    <ItemsControl ItemsSource="{Binding Chat.Turns}" Margin="0,2">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:TurnViewModel">
+                                <Border Background="#181B22" CornerRadius="12" Padding="12" Margin="0,0,0,12">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock Text="{Binding Question}" FontWeight="Bold" FontSize="14" TextWrapping="Wrap" />
+                                        <Grid ColumnDefinitions="*,*">
+                                            <ContentControl Grid.Column="0" Content="{Binding Graph}"
+                                                            ContentTemplate="{StaticResource AnswerCardTemplate}" Margin="0,0,6,0" />
+                                            <ContentControl Grid.Column="1" Content="{Binding Vector}"
+                                                            ContentTemplate="{StaticResource AnswerCardTemplate}" Margin="6,0,0,0" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+
+                <!-- Stats panel -->
+                <ScrollViewer>
+                    <ScrollViewer.IsVisible>
+                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                            <Binding Path="Chat.IsIndexed" />
+                            <Binding Path="Chat.IsStatsVisible" />
+                        </MultiBinding>
+                    </ScrollViewer.IsVisible>
+                    <StackPanel Spacing="14">
+                        <StackPanel Spacing="8" IsVisible="{Binding Chat.IndexingStats, Converter={x:Static ObjectConverters.IsNotNull}}">
+                            <TextBlock Text="Indexing" FontWeight="SemiBold" FontSize="14" />
+                            <Grid ColumnDefinitions="*,*" x:DataType="vm:MainWindowViewModel">
+                                <Border Grid.Column="0" Background="{StaticResource CardBackground}" CornerRadius="10" Padding="14" Margin="0,0,6,0">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Graph" Foreground="{StaticResource GraphAccent}" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding Chat.IndexingStats.GraphNodes, StringFormat='Nodes: {0}'}" FontSize="12" />
+                                        <TextBlock Text="{Binding Chat.IndexingStats.GraphEdges, StringFormat='Edges: {0}'}" FontSize="12" />
+                                        <TextBlock Text="{Binding Chat.IndexingStats.GraphCommunities, StringFormat='Communities: {0}'}" FontSize="12" />
+                                        <TextBlock Text="{Binding Chat.IndexingStats.GraphIndexingMs, StringFormat='Indexing time: {0}ms'}" FontSize="12" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Grid.Column="1" Background="{StaticResource CardBackground}" CornerRadius="10" Padding="14" Margin="6,0,0,0">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Vector" Foreground="{StaticResource VectorAccent}" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding Chat.IndexingStats.VectorChunks, StringFormat='Chunks: {0}'}" FontSize="12" />
+                                        <TextBlock Text="{Binding Chat.IndexingStats.VectorBackend, StringFormat='Backend: {0}'}" FontSize="12" />
+                                        <TextBlock Text="{Binding Chat.IndexingStats.VectorIndexingMs, StringFormat='Indexing time: {0}ms'}" FontSize="12" />
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+                        </StackPanel>
+
+                        <StackPanel Spacing="8">
+                            <TextBlock Text="Comparison averages — this session" FontWeight="SemiBold" FontSize="14" />
+                            <ItemsControl ItemsSource="{Binding Chat.AggregateStats}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="persistence:AggregateMethodStats">
+                                        <Border Background="{StaticResource CardBackground}" CornerRadius="10" Padding="14" Margin="0,0,0,8">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock Text="{Binding Method}" FontWeight="SemiBold" />
+                                                <TextBlock Text="{Binding TurnCount, StringFormat='Turns answered: {0}'}" FontSize="12" />
+                                                <TextBlock Text="{Binding AvgLatencyMs, StringFormat='Avg latency: {0:F0}ms'}" FontSize="12" />
+                                                <TextBlock Text="{Binding AvgContextTokens, StringFormat='Avg context tokens: {0:F0}'}" FontSize="12" />
+                                                <TextBlock Text="{Binding AvgFilePrecision, StringFormat='Avg file precision: {0:F2}'}" FontSize="12" />
+                                                <TextBlock Text="{Binding AvgFileRecall, StringFormat='Avg file recall: {0:F2}'}" FontSize="12" />
+                                                <TextBlock Text="{Binding AvgSymbolRecall, StringFormat='Avg symbol recall: {0:F2}'}" FontSize="12" />
+                                                <TextBlock Text="{Binding AvgScore, StringFormat='Avg human score: {0:F2}'}"
+                                                           IsVisible="{Binding AvgScore, Converter={x:Static ObjectConverters.IsNotNull}}" FontSize="12" />
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+
+            <!-- Composer -->
+            <StackPanel Grid.Row="4" Spacing="6">
+                <TextBlock Text="{Binding Chat.StatusText}" TextWrapping="Wrap" FontSize="12" Foreground="#FFB4B4" />
+                <Border CornerRadius="16" Background="#1A1E26" Padding="12,10">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBox Grid.Column="0" Text="{Binding Chat.NewMessageText}"
+                                 PlaceholderText="Ask a question…"
+                                 AcceptsReturn="True" TextWrapping="Wrap"
+                                 MaxHeight="90" Background="Transparent" BorderThickness="0"
+                                 VerticalAlignment="Center" />
+                        <Button Grid.Column="1" Content="➤" Command="{Binding Chat.SendCommand}"
+                                CornerRadius="18" Width="36" Height="36" Padding="0"
+                                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                                Background="#3A6EF5" BorderThickness="0" Margin="8,0,0,0"
+                                VerticalAlignment="Bottom" />
+                    </Grid>
+                </Border>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

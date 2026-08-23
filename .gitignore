@@ -8,6 +8,10 @@ desktop/**/bin/
 desktop/**/obj/
 *.user
 
+# ── .NET research module (isolated console app, research branch only) ────────
+research/**/bin/
+research/**/obj/
+
 # ── Native CLI venv / local data (kept on disk, not tracked) ─────────────────
 .venv-cli/
 .cli-data/

@@ -1,0 +1,70 @@
+CodeAnalyzer — build & run commands
+====================================
+All commands below assume you are at the repo root (C:\DatabaseAnalyzer).
+
+Build
+-----
+dotnet build desktop\CodeAnalyzer.Desktop\CodeAnalyzer.Desktop.csproj
+
+Run
+---
+dotnet run --project desktop\CodeAnalyzer.Desktop
+
+Run the built exe directly (faster on repeat launches — skips dotnet run's own build check)
+---------------------------------------------------------------------------------------------
+.\desktop\CodeAnalyzer.Desktop\bin\Debug\net10.0\CodeAnalyzer.Desktop.exe
+
+
+Prerequisites (install once)
+-----------------------------
+uv tool install graphifyy
+# optional, only for attaching a live PostgreSQL database:
+uv tool install graphifyy[postgres,sql]
+graphify --version
+
+# Ollama (optional — only needed for the local LLM provider):
+# install from https://ollama.com, then:
+ollama pull llama3.1:8b
+ollama serve
+
+
+Publish a self-contained build
+-------------------------------
+dotnet publish desktop\CodeAnalyzer.Desktop -c Release -r win-x64   --self-contained -p:PublishSingleFile=true
+dotnet publish desktop\CodeAnalyzer.Desktop -c Release -r osx-x64    --self-contained -p:PublishSingleFile=true
+dotnet publish desktop\CodeAnalyzer.Desktop -c Release -r osx-arm64  --self-contained -p:PublishSingleFile=true
+dotnet publish desktop\CodeAnalyzer.Desktop -c Release -r linux-x64  --self-contained -p:PublishSingleFile=true
+
+# Output: desktop\CodeAnalyzer.Desktop\bin\Release\net10.0\<rid>\publish\
+
+
+App data locations
+-------------------
+Windows: %LOCALAPPDATA%\CodeAnalyzer
+macOS:   ~/Library/Application Support/CodeAnalyzer
+Linux:   $XDG_DATA_HOME/CodeAnalyzer (falls back to ~/.local/share/CodeAnalyzer)
+
+
+Research module (research branch only — Graph RAG vs Vector RAG evaluation)
+-----------------------------------------------------------------------------
+dotnet build research\CodeAnalyzer.Research\CodeAnalyzer.Research.csproj
+/
+dotnet run --project research\CodeAnalyzer.Research
+
+# or the built exe directly:
+.\research\CodeAnalyzer.Research\bin\Debug\net10.0\CodeAnalyzer.Research.exe
+
+# GUI, same interaction model as the product app: Select Folder, set the
+# Ollama chat/embedding models and vector backend (in-memory or sqlite-vec),
+# click Index Repository, then chat — each question you send gets a Graph
+# answer and a Vector answer side by side, scoreable inline (0-3). "Load
+# Benchmark..." sends every question from a JSON file through the same chat
+# pipeline into a new session. Results saved to a SEPARATE database from the
+# product app — see "App data locations" above, file is research.db, not
+# codeanalyzer.db. See docs/research-methodology.md for the full methodology.
+
+# Benchmark file shape (JSON array):
+# [{"repository":"my-repo","question":"How does auth work?","expectedFiles":["AuthService.cs"],"expectedSymbols":["AuthService"],"difficulty":"easy"}]
+
+
+See docs/getting-started.md for the full walkthrough.

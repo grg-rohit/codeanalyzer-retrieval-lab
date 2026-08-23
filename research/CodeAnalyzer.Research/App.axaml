@@ -1,0 +1,10 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="CodeAnalyzer.Research.App"
+             RequestedThemeVariant="Dark">
+             <!-- Matches the product app's own default look for this tool's dark-styled UI. -->
+
+    <Application.Styles>
+        <FluentTheme />
+    </Application.Styles>
+</Application>

@@ -1,0 +1,174 @@
+# Research Methodology — Graph RAG vs. Vector RAG
+
+> Companion to [architecture.md](architecture.md) and [phases.md](phases.md), which cover the
+> product application. This document covers `research/CodeAnalyzer.Research` — a separate,
+> isolated Avalonia desktop tool, developed on its own `research` git branch, not part of the
+> product's normal user workflow and not exposed anywhere in its UI.
+
+## Research question
+
+Does structural graph-based retrieval (Graphify) improve repository-level LLM question answering
+compared with semantic vector retrieval, for the kinds of questions a developer actually asks about
+an unfamiliar codebase?
+
+## Hypothesis
+
+Graph-based retrieval should outperform vector retrieval specifically on **relationship** questions
+("what calls X", "how does data flow from A to B") — the graph's edges encode exactly this
+structurally, while a vector index only sees each chunk's semantic content in isolation, with no
+representation of call/import/inheritance relationships between chunks. Vector retrieval should be
+more robust on **vocabulary-gap** questions — where the phrasing of the question shares little
+literal or structural overlap with the code's own identifiers — since it matches on meaning rather
+than exact structure.
+
+## Interaction model: chat, not a batch experiment form
+
+The tool's UI deliberately mirrors the product app's own chat experience (repository pane + session
+list + chat pane) rather than a separate "configure an experiment, click Run, view a results dump"
+screen. A research chat session **is** a `research_experiments` row; indexing happens once per
+repository (`ExperimentRunner.IndexAsync`, triggered by "Index Repository"), and from then on every
+typed question is one chat turn that runs both strategies and renders a Graph answer card side by
+side with a Vector answer card — auto-saved as it happens, with inline 0–3 scoring buttons on each
+card writing straight to `llm_answers.score` on click (no separate "Save Results" step).
+`ExperimentRunner.RunQuestionAsync` reuses the already-indexed strategies rather than re-indexing per
+question, which matters specifically because a chat session can run many turns.
+
+"Load Benchmark…" still exists for the original spec's batch/ground-truth use case, but now feeds the
+same chat pipeline: it loads a JSON question list, starts one new chat session, and sends each
+question through the identical `RunTurnAsync` path a typed message uses — so a benchmark run and a
+manually-typed conversation produce indistinguishable, equally-queryable rows in `research.db`.
+
+**Deliberately out of scope for this UI**: the product app's middle graph-visualization pane (WebView
+rendering, node search box, community checklist). It's a large, separate feature in its own right and
+isn't essential to this tool's actual purpose — comparing retrieval *quality* between two methods, not
+visually exploring the graph — so the research tool's layout is repository pane + chat pane only (no
+middle pane).
+
+## Baseline: two retrieval strategies, one shared evaluation harness
+
+Both methods run through the same `IRetrievalStrategy` interface and the same `ExperimentRunner`, so
+only the retrieval step differs — same repository, same benchmark questions, same Ollama model for
+answer generation, same prompt template.
+
+### Method A — Graph RAG
+
+```text
+repository → graphify extract --code-only → graphify cluster-only → graphify query "<question>" → context → Ollama → answer
+```
+
+Implemented in `GraphRetrievalStrategy`, via a small research-scoped wrapper around the real
+`graphify` CLI (`GraphifyRunner`) — not a reimplementation of Graphify, and not the product's own
+`GraphifyService` (which carries product-only concerns — Postgres/DSN handling, multi-source merge —
+this tool never needs). Source file paths are recovered from `graphify query`'s own text output,
+which embeds each returned node's file as `[src=path ...]`.
+
+### Method B — Vector RAG
+
+```text
+repository → line-based chunker (40 lines, 5-line overlap) → Ollama /api/embed (embeddinggemma) → vector index → cosine similarity search (top 5) → Ollama → answer
+```
+
+Implemented in `VectorRetrievalStrategy`, deliberately minimal per the original spec's "do not
+over-engineer" instruction — no AST-aware chunking, no token-aware splitting.
+
+**Vector backend is pluggable** (`IVectorIndex`), chosen at run time:
+
+- **`InMemoryVectorIndex`** (default) — brute-force, exact cosine similarity, held in memory for one
+  experiment run. No approximation error, no extra dependency. At the repository scale this tool
+  targets (hundreds to low thousands of chunks), a linear scan is fast, and being exact is arguably
+  *more* methodologically rigorous for this comparison than an ANN index would be — there's no
+  approximation error to account for when interpreting results.
+- **`SqliteVecIndex`** — a real ANN-capable vector index via the [sqlite-vec](https://github.com/asg017/sqlite-vec)
+  SQLite extension, loaded through `SqliteConnection.LoadExtension("vec0")`, using
+  `distance_metric=cosine` so its results are directly comparable to the in-memory backend's. Verified
+  directly against a live loaded extension before use: table creation, insertion, and a `MATCH`-based
+  KNN query all confirmed correct with real vectors (near-zero distance for a near-identical vector,
+  ~1.0 for an orthogonal one). **Caveat**: the NuGet package used (`sqlite-vec` 0.1.7-alpha.2.1) is a
+  third-party wrapper, not an official release from the sqlite-vec maintainers — their own repository
+  has an open, unresolved GitHub issue asking for official .NET support. Pinned to this exact version;
+  re-verify before ever bumping it.
+
+- **`FaissVectorIndex`** — Meta's FAISS via the [FaissNet](https://www.nuget.org/packages/FaissNet)
+  binding (a real .NET wrapper, not a Python subprocess — an earlier version of this document assumed
+  no real .NET FAISS library existed; that assumption was wrong and has been corrected here rather than
+  left standing). Verified directly before use: `Index.CreateDefault` + `AddWithIds` + `Search` against
+  real vectors (near-zero for a near-identical vector, correct squared-L2 for an orthogonal one), plus
+  the topK-exceeds-indexed-count edge case (pads with id `-1`, filtered out). FaissNet reports squared
+  L2, not cosine — vectors are L2-normalized before indexing/querying so squared-L2/2 equals cosine
+  distance for unit vectors, matching the other backends' convention.
+- **`LangChainVectorIndex`** — the real, official LangChain.NET vector store
+  ([`LangChain.Databases.Sqlite`](https://github.com/tryAGI/LangChain)'s `SqLiteVectorDatabase`, run
+  in-memory via `:memory:`), not a hand-rolled substitute. Verified directly before use:
+  `GetOrCreateCollectionAsync` + `AddAsync`/`SearchAsync` round-trips real vectors, text, and metadata
+  correctly; LangChain's own `EDistanceMetrics` only offers Euclidean/Manhattan (no Cosine) at the
+  database level and reports non-squared L2, so `(distance²)/2` is used for the same cosine-distance
+  conversion FAISS needs. **Known, deliberately accepted trade-off**: this package transitively pulls
+  in `Microsoft.SemanticKernel.Core`, which carries a critical CVE (CVE-2026-25592, arbitrary file
+  write via `SessionsPythonPlugin`'s file operations) and an unpatched high-severity SQLite CVE
+  (CVE-2025-6965, memory corruption via adversarial aggregate SQL) — see
+  `CodeAnalyzer.Research.csproj`'s own comment. Neither vulnerable code path is reachable through how
+  this tool uses the package (no Python plugin execution, no attacker-controlled SQL), so this was a
+  deliberate, reviewed decision to accept the dependency rather than an oversight.
+
+All four backends produced the same top-4 retrieved files in real testing against the same repository
+and question — expected, since all four compute (near-)exact nearest-neighbor search over the same
+embeddings, just via different execution paths (brute-force in-memory, a SQLite extension, FAISS, and
+LangChain's own SQLite-backed store). This is itself a useful sanity check that all four integrations
+are correct, not four different retrieval behaviors dressed up as "backend choice."
+
+Also verified: running `SqliteVecIndex` and `LangChainVectorIndex` back-to-back in the same process
+(both ultimately touch native SQLite, via different paths — `Microsoft.Data.Sqlite` with an extension
+load, versus LangChain's own SQLite usage) caused no provider conflict — confirmed by actually indexing
+and querying with all four backends sequentially in one running process before calling this done.
+
+## Evaluation metrics
+
+- **Retrieval — file precision/recall**: exact (case-insensitive, substring) match between retrieved
+  file paths and a benchmark question's `expectedFiles`. `NaN` (not a fabricated score) when a
+  question has no expected files.
+- **Retrieval — symbol recall**: whether each `expectedSymbols` name appears as a substring of some
+  retrieved file path. Recall only — there's no meaningful per-symbol precision counterpart.
+- **Context efficiency**: word-count of the retrieved context text (not a real tokenizer — a
+  deliberately simple approximation, adequate for comparing relative context size between the two
+  methods, which is all this metric is used for) and retrieval latency in milliseconds.
+- **Human evaluation**: 0 (incorrect) to 3 (correct), clicked inline on each answer card in the chat
+  UI, stored in `llm_answers.score` the moment it's clicked. Never auto-computed or claimed — a human
+  has to actually judge each answer. Reopening a previously-scored session redundantly re-writes the
+  same score value on load (a known, harmless idempotent side effect of how saved turns are
+  rehydrated into view models — not worth a bypass mechanism in a research tool).
+
+## Data storage
+
+A completely separate SQLite database (`research.db`), never the product's `codeanalyzer.db` — see
+`Persistence/ResearchDatabase.cs`'s own doc comment for why: this is developed on a separate git
+branch that's switched to and from the product branch repeatedly, and app-data lives outside git
+entirely, so this file is unaffected by which branch is checked out. A shared, version-tracked schema
+would risk migration-number conflicts the moment the two branches' migration histories diverge, and
+a shared file would let research tables show up in (or get confused with) the product's own database
+across branch switches. Tables: `research_experiments`, `research_questions`, `retrieval_results`,
+`llm_answers` — see the schema in `ResearchDatabase.cs`.
+
+## Limitations
+
+- **File precision penalizes Graph RAG's retrieval style, not necessarily its quality.** Verified in a
+  real run: `graphify query`'s BFS traversal returned ~29-30 related files for a question with one
+  expected file, giving a precision of ~0.03-0.05, while Vector RAG's top-5 chunk retrieval naturally
+  landed around 0.25-0.33 for the same question — purely because it returns far fewer files by
+  construction. Both methods correctly identified the right answer (verified: both produced accurate,
+  on-topic answers naming the correct class). **Precision as computed here should not be read as
+  "Vector RAG retrieves more accurately than Graph RAG"** — it mostly reflects that the two methods
+  return very different amounts of context by design. Recall is a fairer comparison between them for
+  this reason.
+- **Substring-based symbol/file matching, not semantic matching.** A retrieved file path "matches" an
+  expected symbol if it contains that symbol name as a substring — simple and transparent, but not
+  robust to naming mismatches (e.g. an expected symbol `AuthService` won't match a file named
+  `authentication_handler.py`).
+- **Chunking is line-based, not AST-aware.** A chunk boundary can split a function or class in half,
+  which may reduce Vector RAG's effective retrieval quality relative to a production-grade chunker.
+- **Small-scale verification only.** Real runs so far have used a 2-question benchmark against one
+  repository (this project's own desktop app). No claim of statistical significance is made or implied
+  by anything in this document — a real study needs a larger, more diverse benchmark set before any
+  conclusion should be drawn from the numbers this tool produces.
+- **Answer quality itself is judged by the same Ollama model for both methods** (no separate,
+  independent judge model) — human scoring exists specifically to provide an independent check on
+  this, and should not be skipped when treating results as meaningful.
