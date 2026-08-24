@@ -29,4 +29,7 @@ public sealed class ExperimentResult
 
     /// <summary>0-3 human score, null until scored — see phases.md's "Human evaluation".</summary>
     public int? Score { get; set; }
+
+    /// <summary>Tool-execution log for agentic strategies (Hybrid) — empty for everything else.</summary>
+    public IReadOnlyList<string> ExecutionLog { get; init; } = [];
 }

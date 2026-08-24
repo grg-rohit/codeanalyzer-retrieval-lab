@@ -22,4 +22,7 @@ public interface IRetrievalStrategy
 
     /// <summary>Source file paths behind the most recent RetrieveContextAsync call.</summary>
     IReadOnlyList<string> GetRetrievedSources();
+
+    /// <summary>Human-readable log lines describing how the most recent RetrieveContextAsync call worked internally — empty for strategies with nothing agentic to show (everything except Hybrid).</summary>
+    IReadOnlyList<string> GetExecutionLog() => [];
 }

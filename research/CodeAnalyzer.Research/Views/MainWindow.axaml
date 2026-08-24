@@ -19,6 +19,7 @@
         <SolidColorBrush x:Key="BorderMuted" Color="#323644" />
         <SolidColorBrush x:Key="GraphAccent" Color="#9B5CFF" />
         <SolidColorBrush x:Key="VectorAccent" Color="#2F9BFF" />
+        <SolidColorBrush x:Key="HybridAccent" Color="#2FD48F" />
 
         <!-- One card template, reused for both the Graph and Vector side of each turn. -->
         <DataTemplate x:Key="AnswerCardTemplate" x:DataType="vm:AnswerViewModel">
@@ -28,6 +29,22 @@
                     <TextBlock Text="{Binding MetricsDisplay}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
                     <TextBlock Text="files touched:" FontSize="11" Opacity="0.5" Margin="0,2,0,0" />
                     <TextBlock Text="{Binding SourcesDisplay}" TextWrapping="Wrap" FontSize="11" Opacity="0.65" />
+
+                    <StackPanel IsVisible="{Binding HasExecutionLog}" Spacing="4" Margin="0,2,0,0">
+                        <TextBlock Text="tool execution log:" FontSize="11" Opacity="0.5" />
+                        <Border Background="#0B0D12" CornerRadius="6" Padding="8" MaxHeight="140">
+                            <ScrollViewer>
+                                <ItemsControl ItemsSource="{Binding ExecutionLog}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding}" FontFamily="Consolas,monospace" FontSize="10" TextWrapping="Wrap" Opacity="0.75" />
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                        </Border>
+                    </StackPanel>
+
                     <TextBlock Text="{Binding Answer}" TextWrapping="Wrap" FontSize="12" Margin="0,4,0,0" />
 
                     <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,6,0,0">
@@ -179,11 +196,13 @@
                     <Border Height="1" Background="{StaticResource BorderMuted}" Opacity="0.8" Margin="0,10,0,0" />
 
                     <TextBlock Text="{Binding IndexStatusText}" TextWrapping="Wrap" FontSize="12" FontWeight="SemiBold" Margin="0,10,0,0" />
-                    <Button Content="Index Repository" Command="{Binding IndexRepositoryCommand}" Classes="primary"
+                    <Button Content="Continue Index" Command="{Binding IndexRepositoryCommand}" Classes="primary"
                             HorizontalAlignment="Stretch" Margin="0,4,0,0" />
-                    <Button Content="Rebuild Index" Command="{Binding RebuildIndexCommand}" Classes="ghost"
+                    <Button Content="Fresh Index" Command="{Binding RebuildIndexCommand}" Classes="ghost"
                             HorizontalAlignment="Stretch" Margin="0,4,0,0" />
-                    <TextBlock Text="Index Repository reuses an existing graph/vector cache when present. Rebuild Index forces a fresh one (needed after real code changes — there's no automatic staleness detection)."
+                    <Button Content="Cancel Indexing" Command="{Binding CancelIndexingCommand}" Classes="ghost"
+                            HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <TextBlock Text="Continue Index resumes saved graph/vector progress when possible. Fresh Index clears the current index first. Cancel stops the active run without clearing completed progress."
                                TextWrapping="Wrap" FontSize="10" Opacity="0.5" />
                     <TextBox Text="{Binding ProgressLog}"
                              IsVisible="{Binding IsIndexing}"
@@ -304,7 +323,7 @@
                     <StackPanel Spacing="14">
                         <StackPanel Spacing="8" IsVisible="{Binding Chat.IndexingStats, Converter={x:Static ObjectConverters.IsNotNull}}">
                             <TextBlock Text="Indexing" FontWeight="SemiBold" FontSize="14" />
-                            <Grid ColumnDefinitions="*,*" x:DataType="vm:MainWindowViewModel">
+                            <Grid ColumnDefinitions="*,*,*" x:DataType="vm:MainWindowViewModel">
                                 <Border Grid.Column="0" Background="{StaticResource CardBackground}" CornerRadius="10" Padding="14" Margin="0,0,6,0">
                                     <StackPanel Spacing="4">
                                         <TextBlock Text="Graph" Foreground="{StaticResource GraphAccent}" FontWeight="SemiBold" />
@@ -314,12 +333,19 @@
                                         <TextBlock Text="{Binding Chat.IndexingStats.GraphIndexingMs, StringFormat='Indexing time: {0}ms'}" FontSize="12" />
                                     </StackPanel>
                                 </Border>
-                                <Border Grid.Column="1" Background="{StaticResource CardBackground}" CornerRadius="10" Padding="14" Margin="6,0,0,0">
+                                <Border Grid.Column="1" Background="{StaticResource CardBackground}" CornerRadius="10" Padding="14" Margin="6,0,6,0">
                                     <StackPanel Spacing="4">
                                         <TextBlock Text="Vector" Foreground="{StaticResource VectorAccent}" FontWeight="SemiBold" />
                                         <TextBlock Text="{Binding Chat.IndexingStats.VectorChunks, StringFormat='Chunks: {0}'}" FontSize="12" />
                                         <TextBlock Text="{Binding Chat.IndexingStats.VectorBackend, StringFormat='Backend: {0}'}" FontSize="12" />
                                         <TextBlock Text="{Binding Chat.IndexingStats.VectorIndexingMs, StringFormat='Indexing time: {0}ms'}" FontSize="12" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Grid.Column="2" Background="{StaticResource CardBackground}" CornerRadius="10" Padding="14" Margin="6,0,0,0">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Vector+Graph (Agentic)" Foreground="{StaticResource HybridAccent}" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding Chat.IndexingStats.HybridIndexingMs, StringFormat='Indexing time: {0}ms'}" FontSize="12" />
+                                        <TextBlock Text="No persisted index — scored fresh per question" FontSize="11" Opacity="0.55" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </Border>
                             </Grid>

@@ -156,14 +156,195 @@ only the list passed into it:
   result being highly dependent on the selected model's own agentic
   tool-use ability, not a fixed baseline.
 
-Adding "Direct" generalized the turn/persistence plumbing that used to
+- **`HybridRetrievalStrategy`** ("Vector+Graph (Agentic)") — a 3-tier
+  method combining Graph and Vector's macro-level narrowing with Direct's
+  agentic exploration, rather than any one of them alone. See its own
+  subsection below for the diagram, the Tier 3 implementation, and the
+  real bug found while verifying it.
+
+Adding a method generalized the turn/persistence plumbing that used to
 hardcode exactly two named answers (Graph, Vector) into a list — see
 `TurnViewModel.Answers`, `SavedTurn.Answers`, and
 `ResearchChatRepository.AddTurn(..., IReadOnlyList<ExperimentResult>)`. A
-fourth method needs no further changes there; `MainWindow.axaml`'s
+new method needs no further changes there; `MainWindow.axaml`'s
 per-turn card list is a plain `ItemsControl` over `Answers` inside a
-`UniformGrid`, so it renders however many methods ran without XAML
-changes either.
+`UniformGrid`, so it renders however many methods ran (now four) without
+XAML column changes.
+
+## `HybridRetrievalStrategy` in depth ("Vector+Graph (Agentic)")
+
+```text
+                              question
+                                 │
+                                 ▼
+ ┌─────────────────────────────────────────────────────────────────────┐
+ │ TIER 1 — Hybrid RAG scope filtering                                  │
+ │                                                                       │
+ │  GraphRetrievalStrategy (composed, not duplicated)                   │
+ │     graphify query  ──►  candidate file list (raw, POSIX-style)      │
+ │                              │ NormalizePath (/ → OS separator)      │
+ │                              ▼                                       │
+ │  CodeChunker.ChunkFiles(candidates)  ──►  chunks (ONLY these files)  │
+ │                              │                                       │
+ │                              ▼                                       │
+ │  Ollama /api/embed  ──►  throwaway InMemoryVectorIndex.SearchAsync   │
+ │                              │  (top SeedTopK = 5, bypasses          │
+ │                              │   IVectorIndex's 4-backend selection) │
+ └──────────────────────────────┼───────────────────────────────────────┘
+                                 ▼
+                  seedFiles (candidates) + seed context text
+                                 │
+                                 ▼
+ ┌─────────────────────────────────────────────────────────────────────┐
+ │ TIER 2 — Bound agent tool loop (allowedFiles = HashSet<string>)      │
+ │                                                                       │
+ │   loop, up to MaxToolRounds = 6:                                     │
+ │     model emits ONE "ACTION: <verb> <args>" line                     │
+ │       grep <text>   → matches only within allowedFiles               │
+ │       glob <pattern>→ filters only within allowedFiles               │
+ │       read <path> a b → never restricted                             │
+ │       escalate <reason> → see Tier 3                                 │
+ │     result appended as "OBSERVATION:" for the next round             │
+ │     no ACTION line in the reply  ⇒  model considers itself done      │
+ └──────────────────────────────┬────────────────────────────────────────┘
+                                 │
+                    ACTION: escalate <reason>
+                                 │
+                                 ▼
+ ┌─────────────────────────────────────────────────────────────────────┐
+ │ TIER 3 — Dynamic error-correction (allowedFiles = null)              │
+ │                                                                       │
+ │   same loop, same round budget (escalating consumes a round) —       │
+ │   grep/glob now walk the WHOLE repository tree                       │
+ │   (same file-walk EnumerateFiles Direct uses), recovering files      │
+ │   Tier 1's graph traversal never linked (e.g. an unimported          │
+ │   "orphan" file) — re-injected as OBSERVATIONs into the same loop    │
+ └──────────────────────────────┬────────────────────────────────────────┘
+                                 ▼
+              seed context (Tier 1) + full ACTION/OBSERVATION
+                    transcript (Tier 2/3) = "context"
+                                 │
+                                 ▼
+              ExperimentRunner's usual single final-answer call
+                    (same BuildPrompt + GenerateAsync every
+                     other method already goes through — no
+                     special-casing needed for this method)
+```
+
+### Tier 1 — implementation
+
+`IndexRepositoryAsync` composes a `GraphRetrievalStrategy` instance and delegates entirely to its
+`IndexRepositoryAsync` (build-or-reuse `graphify-out/graph.json` — no duplicated Graphify logic) —
+deliberately does *no* embedding at index time, since the whole point is a cheap index and
+targeted, per-question embedding only. `RetrieveContextAsync` then calls the composed strategy's
+own `RetrieveContextAsync`/`GetRetrievedSources()` to get the graph-pruned file list, normalizes
+its paths (see "Path-separator normalization" below), and hands that list to
+`ScoreCandidateFilesAsync`: `CodeChunker.ChunkFiles` (a new method, extracted from
+`ChunkRepository`'s per-file loop — deliberately skips the extension allowlist, since these files
+are already graph-verified as relevant) chunks *only* the candidates, `OllamaEmbeddingClient` embeds
+them in batches of 16 (same batching `VectorRetrievalStrategy` uses), and a throwaway
+`InMemoryVectorIndex` — built fresh, thrown away after the call — scores them, bypassing
+`IVectorIndex`'s pluggable-backend selection entirely (none of the four backends support
+filtered/scoped search, and FAISS/LangChain have no clean metadata-filter API to add one to). The
+top `SeedTopK = 5` chunks' distinct files become `seedFiles`; their text becomes the seed context.
+
+### Tier 2/3 — implementation
+
+Both tiers are the *same* loop and the *same* `HashSet<string>? allowedFiles` field — Tier 2 is
+simply "loop while `allowedFiles` is non-null," Tier 3 is "loop after it becomes `null`." Concretely
+(`HybridRetrievalStrategy.RetrieveContextAsync`):
+
+- `allowedFiles` starts as `seedFiles.ToHashSet(OrdinalIgnoreCase)` (or `null` outright if Tier 1
+  found zero candidates, in which case the loop starts already unrestricted — Tier 3 becomes the
+  only path, matching "graph pruning found nothing" as a legitimate all-repo fallback rather than a
+  dead end).
+- Each round, `ParseAction` extracts one `(Verb, Args)` from the model's reply. If the verb is
+  `escalate`, the handler doesn't call `ExecuteAction` at all — it directly sets
+  `allowedFiles = null`, appends `[TOOL] Escalating to repository-wide search: {reason}` to the
+  execution log, and synthesizes a fixed observation ("Scope unlocked…") rather than running a real
+  search — escalation is a pure scope change, not itself a lookup.
+- `Grep`/`Glob` both branch on whether `allowedFiles` is `null`: restricted, they iterate
+  `allowedFiles` directly (a handful of known paths — genuinely cheap, no tree walk, matching Tier
+  2's "don't touch the whole repo" goal) and use `FileSystemName.MatchesSimpleExpression` for glob's
+  filename matching; unrestricted, they fall back to the same `EnumerateFiles` stack-based tree walk
+  `GrepGlobReadRetrievalStrategy` (Direct) uses, with the same `ExcludedDirectoryNames` set
+  (`bin`/`obj`/`node_modules`/`.git`/etc.). `Read` never checks `allowedFiles` at all — reading a
+  path the model already has isn't a scope concern, restricted or not.
+- Restricted responses append a scope note (`"... (restricted to candidate files — ACTION: escalate
+  to search the whole repository)"`) so a genuinely-empty restricted result *tells the model itself*
+  that escalating is the next available move, rather than leaving it to infer that from silence.
+- The round budget (`MaxToolRounds = 6`) is shared across both tiers — escalating consumes a round
+  like any other action, so a model that escalates late has fewer rounds left to actually use the
+  unlocked scope. This was a deliberate simplicity choice (one counter, one loop) over giving Tier 3
+  its own separate budget.
+- Every action — including `escalate` itself — is appended to `_lastExecutionLog`, which
+  `GetExecutionLog()` exposes (a new `IRetrievalStrategy` default-interface member, `=> []` for
+  every other strategy, so nothing else needed to change) for the UI's "tool execution log" panel,
+  and persisted via a new `executionLog` key inside the existing `retrieved_items_json` JSON blob —
+  no database migration needed, since that column was already a flexible JSON payload.
+- Two extra booleans, `hasEscalated` and `searchedSinceEscalation`, enforce that escalating actually
+  gets used: `hasEscalated` flips true the moment `allowedFiles` becomes `null` (either via
+  `escalate` or because Tier 1 found nothing to begin with); `searchedSinceEscalation` resets to
+  `false` on every escalation and flips `true` the moment any real `grep`/`glob`/`read` executes
+  afterward. If the model tries to end the loop (no `ACTION` line) while `hasEscalated` is true but
+  `searchedSinceEscalation` is still false, the reply is rejected with a corrective user message
+  ("you escalated but haven't actually searched yet") instead of accepted as final — bounded to
+  `round < MaxToolRounds - 1` so a model that keeps refusing still gets a real answer out of the
+  last round rather than none. See "Real bug found and fixed" below for the real run this came from.
+
+### Real bug found and fixed via live testing
+
+Models very commonly quote their own search terms (`ACTION: grep "architecture"`, matching normal
+shell/grep conventions) — the ACTION parser was keeping the literal quote characters as part of the
+pattern, so every quoted grep/glob silently matched nothing. This was driving spurious escalations
+(the loop reading "no match" as "the candidates don't have this," when really it was "the search
+itself is broken") — verified via a real before/after run against this repository
+(`qwen2.5-coder:14b`): a question about local run instructions escalated three times, glob-matched
+`README.md`'s filename twice, but never actually read its content before exhausting
+`MaxToolRounds`, producing a wrong "no README exists" answer. Fixed with `StripWrappingQuotes` (one
+layer of symmetric `"`/`'` stripping, applied in `ParseAction` and again to `Read`'s assembled path,
+since a multi-token `read "path" 1 50` only has its first token quoted) in both
+`HybridRetrievalStrategy` and, since it's the identical parsing pattern, `GrepGlobReadRetrievalStrategy`
+(Direct) too. After the fix, the same question correctly escalated once (a literal multi-word
+phrase genuinely isn't in the candidate files — a legitimate escalation), found and read both
+READMEs, and gave a grounded (still negative, but now genuinely checked) answer. On a simpler
+architecture question, the fix took Tier 2 from "escalate immediately because grep never worked" to
+answering correctly with a single unrestricted `grep` + `read`, no escalation needed at all.
+
+A related follow-up bug, found the same way in Direct (see research-methodology.md's Method C
+section for the full before/after): models also format `grep` like a real shell command with a
+leading flag (`ACTION: grep -i "ffmpeg"`), which the quote fix alone didn't cover since the pattern
+no longer starts with a quote character. Fixed with `CleanSearchPattern` (strips one leading
+flag-shaped token, then re-applies `StripWrappingQuotes`) in both `HybridRetrievalStrategy` and
+`GrepGlobReadRetrievalStrategy`. A third variant — a trailing glob-style scope argument after the
+pattern (`grep "ffmpeg" **/*.py`) — surfaced on a repeat run and is not yet handled; see
+research-methodology.md's Method C section for why it was left as a documented gap rather than
+chased immediately.
+
+A separate, third bug: a model could escalate and then immediately give up with zero repository-wide
+searching. Confirmed on a real run: a vague follow-up question ("explain me how it works now") made
+Tier 1 seed a single unhelpful candidate (`docs/encoding-quality.md`), one restricted `grep` against
+it failed, the model escalated, and its very next reply was "I am sorry, I am unable to provide any
+information" — never having searched the now-unlocked repository at all. Escalation exists
+specifically to recover from a weak Tier 1 seed, so a model bailing without using it defeats Tier
+3's whole purpose. Fixed with the `hasEscalated`/`searchedSinceEscalation` tracking described above.
+Paired with a system-prompt change: escalation was previously only motivated by "grep/glob against
+the candidates came up empty" — it now also names noticing an unresolved reference (a function/
+class/import used in a candidate file but not defined in any candidate file seen) as a trigger.
+Verified together on the same question/seed: the model read `docs/encoding-quality.md`, recognized
+it names `app/ffmpeg_service.py` as holding the real settings, escalated with that reasoning stated
+explicitly in its own `ACTION: escalate` text, searched for real this time, and answered with the
+actual `FULL_LADDER` bitrate table and `SEGMENT_DURATION` value — instead of the earlier flat
+refusal. Slower (~264s vs ~2.5s for the original failing run) since correcting a model that wants to
+stop costs extra round-trips, a real, worthwhile trade for no longer being wrong.
+
+### Path-separator normalization
+
+Tier 1 mixes `graphify query`'s raw POSIX-style `src=` paths with Tier 2/3's OS-native paths (from
+`CodeChunker`/`EnumerateFiles`) — normalized (`.Replace('/', Path.DirectorySeparatorChar)`)
+immediately after extracting Tier 1's file list, before it's used for chunking, `allowedFiles`, or
+merged into the final sources set. Verified via harness: no source in the final list still contains
+`/`, and no case-insensitive duplicates (the same file appearing once per separator style) survive.
 
 ## Answer-generation provider abstraction
 
@@ -290,6 +471,72 @@ deliberately aggregate in C#, not via SQL `AVG()`/`json_extract()` —
 reusing the same parsing `GetTurnsForSession` already does avoids depending
 on the SQLite build's JSON1 support for an equivalent, harder-to-verify
 SQL-side computation.
+
+**Unload on app close**: `MainWindow.axaml.cs` hooks `Window.Closing` —
+first entry cancels the close (`e.Cancel = true`), awaits
+`MainWindowViewModel.UnloadModelsOnExitAsync()` (unloads the embedding
+model always, the answer model only if it's the Ollama provider, both via
+the same `OllamaModelControl.UnloadAsync` the manual "Stop Model" buttons
+use, run concurrently and bounded to ~3s total via one shared
+`CancellationTokenSource` so an unresponsive daemon can't hang shutdown),
+then closes for real. Verified end-to-end through the built `.exe`, not
+just the isolated HTTP call: loaded both a model the app was actually
+configured to use (`embeddinggemma:latest`) and an unrelated one outside
+its knowledge (`qwen2.5-coder:14b`, loaded manually via `ollama run`),
+sent the window a graceful close request, and confirmed via `ollama ps`
+afterward that only the app's own model was unloaded, the unrelated one
+was correctly left alone, and the process actually exited (not hung).
+
+**Resumable indexing after a mid-run failure**: real diagnosis of a failed indexing run (against
+this repository's `python-hls-streaming` target, 10,261 real chunks — confirmed via a harness, not
+assumed) via `%LOCALAPPDATA%\Ollama\server.log` found the embedding runner had already successfully
+processed thousands of `/api/embed` calls before finally failing one — a long-running llama-server
+instance degrading under sustained sequential load on this hardware, not an upfront VRAM race (an
+earlier, partially wrong read of the same symptom — corrected once the real cause became clear). The
+compounding problem this app *does* control: on every "Index Repository" click,
+`_currentVectorIndex` was unconditionally disposed and rebuilt from scratch, even on a retry right
+after a failure — for in-memory/FAISS (no on-disk form by design) this meant every retry restarted
+chunking+embedding completely, piling more cumulative load onto the same struggling runner instead
+of less. `VectorRetrievalStrategy.IndexRepositoryAsync` also had a related, independent bug: its
+`if (vectorIndex.Count > 0) return;` guard treated *any* existing progress — including a partial
+count left by a failed attempt — as "fully done," silently leaving a partially-indexed repository
+stuck incomplete forever on every subsequent retry (this affected sqlite-vec/LangChain too, since
+reopening their cache file naturally reloads a partial row count).
+
+Fixed in two places: `VectorRetrievalStrategy.IndexRepositoryAsync` now resumes from
+`vectorIndex.Count` instead of skipping entirely — `CodeChunker.ChunkRepository` is a deterministic,
+ordered walk (same repo content → same order), so `.Skip(alreadyIndexed)` correctly continues where
+a failed attempt left off. `MainWindowViewModel.IndexRepositoryAsync` now reuses the existing
+`_currentVectorIndex` instance across a same-session retry instead of disposing and rebuilding it,
+tracked via a new `_currentVectorIndexEmbeddingModel` field compared against the current
+backend/model selection (mismatch, or no existing instance, still triggers a fresh build); `Rebuild
+Index` is unaffected since it already nulls `_currentVectorIndex` itself before calling this,
+correctly forcing a genuine fresh start. Verified via a real harness: pre-populated an
+`InMemoryVectorIndex` with the first half of the repository's real chunks (fake vectors — only
+`Count` matters to the resume logic), called `IndexRepositoryAsync` again, and confirmed the final
+count was exactly the full chunk count (10,261) — not `5,130 + 10,261`, which is what a broken
+"resume" that actually re-embedded everything would have produced. A second call against an
+already-fully-indexed instance completed in ~1.2s doing zero embedding work (chunking is a real
+filesystem walk even when nothing new gets embedded, so this isn't instant, but it does no `/api/embed`
+calls at all).
+
+**Unload the answer model before indexing**: this GPU has only 8GB VRAM, and indexing needs to
+spawn a fresh Ollama runner for the embedding model — real diagnosis of a live failure (via
+`%LOCALAPPDATA%\Ollama\server.log`, not guessed) found that a large answer model (e.g. a 14B model)
+left resident from a recent chat turn can leave too little free VRAM for that spawn, surfacing as
+`Ollama /api/embed returned 400 ... dial tcp ... failed to respond` — an Ollama-internal runner
+startup race, not a bug in this app's own code. Stopping only the *embedding* model (a separate,
+unrelated runner) didn't fix it, since the answer model was the one actually holding the VRAM.
+`IndexRepositoryAsync` now unloads the answer model first (best-effort, via the same
+`OllamaModelControl.UnloadAsync`, only when `IsOllamaAnswerSelected`; failures are swallowed —
+indexing proceeds regardless) before building the vector index, freeing VRAM before the embedding
+runner needs to spawn. Verified the unload mechanism itself directly: loaded `qwen2.5-coder:14b` via
+a real `/api/generate` call (confirmed via `ollama ps`), issued the exact `keep_alive: 0` unload call
+`OllamaModelControl.UnloadAsync` makes, and confirmed `ollama ps` emptied immediately
+(`"done_reason":"unload"`). The full integration (this firing at the right point inside a real
+"Index Repository" click) needs a GUI click to confirm end-to-end — handed off for visual
+confirmation rather than built out as a separate harness, given the underlying mechanism was already
+proven reliable earlier this session (including in the shutdown-unload path above).
 
 **Testing this tool**: if you write a verification harness against
 `research.db`, never delete "everything in `research_experiments`" as

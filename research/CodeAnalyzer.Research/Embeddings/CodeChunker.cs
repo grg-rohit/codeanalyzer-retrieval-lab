@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace CodeAnalyzer.Research.Embeddings;
 
@@ -27,21 +28,32 @@ public static class CodeChunker
         "bin", "obj", "node_modules", ".git", "dist", "build", "venv", ".venv", "__pycache__", "graphify-out",
     };
 
-    public static IEnumerable<CodeChunk> ChunkRepository(string repositoryPath)
+    public static IEnumerable<CodeChunk> ChunkRepository(string repositoryPath) =>
+        ChunkFiles(repositoryPath, EnumerateFiles(repositoryPath).Select(f => Path.GetRelativePath(repositoryPath, f)));
+
+    /// <summary>
+    /// Chunks a specific, already-known-relevant set of files (e.g. a
+    /// graph-pruned candidate set) instead of walking the whole repository.
+    /// Deliberately does NOT apply <see cref="IndexableExtensions"/> —
+    /// unlike <see cref="ChunkRepository"/>'s full-tree walk, these paths
+    /// were already selected by something else (Graphify) as relevant, so
+    /// re-filtering by extension here would only drop legitimately relevant
+    /// non-code files (docs, config) that caller already vouched for.
+    /// </summary>
+    public static IEnumerable<CodeChunk> ChunkFiles(string repositoryPath, IEnumerable<string> relativeFilePaths)
     {
-        foreach (var file in EnumerateFiles(repositoryPath))
+        foreach (var relativePath in relativeFilePaths)
         {
             string[] lines;
             try
             {
-                lines = File.ReadAllLines(file);
+                lines = File.ReadAllLines(Path.Combine(repositoryPath, relativePath));
             }
             catch (IOException)
             {
                 continue;
             }
 
-            var relativePath = Path.GetRelativePath(repositoryPath, file);
             for (var start = 0; start < lines.Length; start += ChunkLines - OverlapLines)
             {
                 var end = Math.Min(start + ChunkLines, lines.Length);
