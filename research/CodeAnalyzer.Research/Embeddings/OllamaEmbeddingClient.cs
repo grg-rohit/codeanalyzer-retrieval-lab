@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using CodeAnalyzer.Research.Services.Providers;
 
 namespace CodeAnalyzer.Research.Embeddings;
 
@@ -20,7 +21,7 @@ public sealed class OllamaEmbeddingClient(HttpClient httpClient, string model, s
     {
         var response = await httpClient.PostAsJsonAsync(
             $"{baseUrl}/api/embed", new { model, input = texts }, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await HttpErrorDetail.EnsureSuccessOrThrowWithDetailAsync(response, "Ollama /api/embed", cancellationToken);
 
         using var document = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancellationToken));
         var embeddingsProp = document.RootElement.GetProperty("embeddings");

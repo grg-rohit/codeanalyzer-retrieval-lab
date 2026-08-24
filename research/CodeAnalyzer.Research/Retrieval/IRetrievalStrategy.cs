@@ -5,14 +5,14 @@ using System.Threading.Tasks;
 namespace CodeAnalyzer.Research.Retrieval;
 
 /// <summary>
-/// Common shape for both retrieval methods under comparison — the
-/// experiment runner drives either implementation identically, so the only
-/// thing that differs between a "Graph RAG" run and a "Vector RAG" run is
-/// which strategy is plugged in.
+/// Common shape for every retrieval method under comparison — the
+/// experiment runner drives every implementation identically, so the only
+/// thing that differs between a "Graph RAG" run, a "Vector RAG" run, and a
+/// "Direct" (no index) run is which strategy is plugged in.
 /// </summary>
 public interface IRetrievalStrategy
 {
-    /// <summary>"Graph" | "Vector" — used as the `method` column in retrieval_results/llm_answers.</summary>
+    /// <summary>"Graph" | "Vector" | "Direct" — used as the `method` column in retrieval_results/llm_answers.</summary>
     string Name { get; }
 
     Task IndexRepositoryAsync(string repositoryPath, CancellationToken cancellationToken = default);

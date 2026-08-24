@@ -13,10 +13,12 @@ using CommunityToolkit.Mvvm.Input;
 namespace CodeAnalyzer.Research.ViewModels;
 
 /// <summary>
-/// Chat-session management plus the dual-retrieval RAG pipeline itself —
+/// Chat-session management plus the multi-retrieval RAG pipeline itself —
 /// mirrors the product app's own ChatViewModel closely (same session-list/
-/// message-flow shape), except every "message" runs both Graph and Vector
-/// retrieval and shows both answers side by side instead of one.
+/// message-flow shape), except every "message" runs every configured
+/// retrieval method (Graph, Vector, and — since it's a no-op indexing
+/// strategy, always available — Direct) and shows all their answers side
+/// by side instead of one.
 /// </summary>
 public partial class ResearchChatViewModel : ObservableObject
 {
@@ -63,6 +65,9 @@ public partial class ResearchChatViewModel : ObservableObject
     [ObservableProperty]
     private string _statusText = string.Empty;
 
+    [RelayCommand]
+    private void DismissStatus() => StatusText = string.Empty;
+
     // --- Stats panel: replaces the old fake dashboard. Real numbers only —
     // indexing stats come from ExperimentRunner.IndexAsync, comparison
     // stats are computed from research.db rows via ResearchChatRepository. ---
@@ -91,21 +96,49 @@ public partial class ResearchChatViewModel : ObservableObject
             AggregateStats.Add(stats);
     }
 
+    /// <summary>
+    /// Called once, right after construction — Sessions spans every
+    /// repository ever indexed here (not just whichever one happens to be
+    /// currently selected), so the session list behaves like a normal chat
+    /// app's conversation list: every past conversation is always visible
+    /// and clickable, regardless of which repo is currently loaded.
+    /// </summary>
+    public void LoadAllSessions()
+    {
+        Sessions.Clear();
+        foreach (var session in _repository.GetAllSessions())
+            Sessions.Add(session);
+    }
+
+    /// <summary>
+    /// A repository was explicitly selected by hand (Select Folder) —
+    /// resets indexing state and, if this repository already has a
+    /// session, selects its most recent one; otherwise clears the
+    /// selection entirely (ready for New Chat). Sessions itself is never
+    /// touched here — it's global, loaded once by LoadAllSessions.
+    /// </summary>
     public void LoadForRepository(string repositoryPath)
+    {
+        PrepareForRepositorySwitch(repositoryPath);
+        SelectedSession = Sessions.FirstOrDefault(s => s.Repository == repositoryPath);
+    }
+
+    /// <summary>
+    /// A session for a DIFFERENT repository than the currently active one
+    /// was just selected (see MainWindowViewModel's own handling of
+    /// SelectedSession changes) — resets indexing state only, deliberately
+    /// leaving Sessions/SelectedSession/Turns untouched so the click that
+    /// triggered this doesn't get its own selection or just-loaded history
+    /// clobbered out from under it.
+    /// </summary>
+    public void PrepareForRepositorySwitch(string repositoryPath)
     {
         _repositoryPath = repositoryPath;
         _runner = null;
         IsIndexed = false;
         IndexingStats = null;
         IsStatsVisible = false;
-        Sessions.Clear();
-        Turns.Clear();
         AggregateStats.Clear();
-
-        foreach (var session in _repository.GetSessionsForRepository(repositoryPath))
-            Sessions.Add(session);
-
-        SelectedSession = Sessions.FirstOrDefault();
     }
 
     /// <summary>Called once, right after MainWindowViewModel finishes indexing both strategies — every chat turn afterward reuses this same runner without re-indexing.</summary>
@@ -126,12 +159,10 @@ public partial class ResearchChatViewModel : ObservableObject
 
         foreach (var saved in _repository.GetTurnsForSession(SelectedSession.Id))
         {
-            Turns.Add(new TurnViewModel
-            {
-                Question = saved.Question,
-                Graph = ToAnswerViewModel(saved.QuestionId, saved.Graph),
-                Vector = ToAnswerViewModel(saved.QuestionId, saved.Vector),
-            });
+            var turnVm = new TurnViewModel { Question = saved.Question, IsLoading = false };
+            foreach (var answer in saved.Answers)
+                turnVm.Answers.Add(ToAnswerViewModel(saved.QuestionId, answer));
+            Turns.Add(turnVm);
         }
 
         if (IsStatsVisible)
@@ -146,7 +177,7 @@ public partial class ResearchChatViewModel : ObservableObject
 
         var name = $"Chat {DateTime.Now:g}";
         var id = _repository.CreateSession(_repositoryPath, name);
-        Sessions.Insert(0, new ChatSessionSummary(id, name, DateTimeOffset.Now));
+        Sessions.Insert(0, new ChatSessionSummary(id, name, _repositoryPath, DateTimeOffset.Now));
         SelectedSession = Sessions[0];
     }
 
@@ -203,39 +234,51 @@ public partial class ResearchChatViewModel : ObservableObject
         await RunTurnAsync(new BenchmarkQuestion { Repository = _repositoryPath ?? string.Empty, Question = question });
     }
 
-    /// <summary>Runs one question through both strategies and persists the turn — used by SendAsync (typed questions) and by "Load Benchmark" (auto-sent questions with ground truth).</summary>
+    /// <summary>
+    /// Runs one question through every configured retrieval strategy and
+    /// persists the turn — used by SendAsync (typed questions) and by
+    /// "Load Benchmark" (auto-sent questions with ground truth). The
+    /// question appears in Turns immediately (IsLoading true, Answers
+    /// empty) rather than only once every method finishes, matching a
+    /// normal chat UI instead of the typed text just vanishing until the
+    /// whole multi-method round trip completes.
+    /// </summary>
     public async Task RunTurnAsync(BenchmarkQuestion question)
     {
         if (_runner is null || SelectedSession is null)
             return;
 
         IsSending = true;
+        var pendingTurn = new TurnViewModel { Question = question.Question };
+        Turns.Add(pendingTurn);
         try
         {
             var results = await _runner.RunQuestionAsync(question);
-            var graphResult = results.FirstOrDefault(r => r.Method == "Graph");
-            var vectorResult = results.FirstOrDefault(r => r.Method == "Vector");
-            if (graphResult is null || vectorResult is null)
+            if (results.Count == 0)
+            {
+                Turns.Remove(pendingTurn);
                 return;
+            }
 
             var expectedContextJson = question.ExpectedFiles.Count > 0 || question.ExpectedSymbols.Count > 0
                 ? System.Text.Json.JsonSerializer.Serialize(new { question.ExpectedFiles, question.ExpectedSymbols, question.Difficulty })
                 : null;
 
-            var questionId = _repository.AddTurn(SelectedSession.Id, question.Question, expectedContextJson, graphResult, vectorResult);
+            var questionId = _repository.AddTurn(SelectedSession.Id, question.Question, expectedContextJson, results);
 
-            Turns.Add(new TurnViewModel
-            {
-                Question = question.Question,
-                Graph = ToAnswerViewModel(questionId, graphResult, "Graph"),
-                Vector = ToAnswerViewModel(questionId, vectorResult, $"Vector ({vectorResult.VectorBackend})"),
-            });
+            foreach (var result in results)
+                pendingTurn.Answers.Add(ToAnswerViewModel(questionId, result, MethodLabelFor(result.Method, result.VectorBackend)));
+            pendingTurn.IsLoading = false;
 
             if (IsStatsVisible)
                 RefreshAggregateStats();
         }
         catch (Exception ex)
         {
+            // Nothing usable came back — remove the pending turn rather
+            // than leaving a permanently-loading card, and surface the
+            // error where the composer already shows it (dismissible).
+            Turns.Remove(pendingTurn);
             StatusText = $"Couldn't get an answer: {ex.Message}";
         }
         finally
@@ -243,6 +286,10 @@ public partial class ResearchChatViewModel : ObservableObject
             IsSending = false;
         }
     }
+
+    /// <summary>"Graph" / "Direct" show as-is; "Vector" gets its backend appended, since which vector index ran is itself part of the comparison.</summary>
+    private static string MethodLabelFor(string method, string? vectorBackend) =>
+        method == "Vector" ? $"Vector ({vectorBackend})" : method;
 
     private AnswerViewModel ToAnswerViewModel(string questionId, ExperimentResult result, string methodLabel) => new(_repository, questionId, result.Method)
     {
@@ -264,7 +311,7 @@ public partial class ResearchChatViewModel : ObservableObject
     // bypass mechanism for a research tool's minor inefficiency.
     private AnswerViewModel ToAnswerViewModel(string questionId, SavedAnswer saved) => new(_repository, questionId, saved.Method)
     {
-        MethodLabel = saved.Method == "Graph" ? "Graph" : $"Vector ({saved.VectorBackend})",
+        MethodLabel = MethodLabelFor(saved.Method, saved.VectorBackend),
         RetrievedSources = saved.Sources,
         ContextTokens = saved.ContextTokens,
         LatencyMs = saved.LatencyMs,

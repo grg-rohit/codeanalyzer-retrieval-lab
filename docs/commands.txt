@@ -68,3 +68,5 @@ dotnet run --project research\CodeAnalyzer.Research
 
 
 See docs/getting-started.md for the full walkthrough.
+
+"Explain the overall architecture in a few sentences: what are the main components, how does a request/video flow through them end to end, and how do they talk to each other? Describe the system, don't list individual functions."

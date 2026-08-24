@@ -1,4 +1,4 @@
-# Research Methodology — Graph RAG vs. Vector RAG
+# Research Methodology — Graph RAG vs. Vector RAG vs. Direct
 
 > Companion to [architecture.md](architecture.md) and [phases.md](phases.md), which cover the
 > product application. This document covers `research/CodeAnalyzer.Research` — a separate,
@@ -8,7 +8,8 @@
 ## Research question
 
 Does structural graph-based retrieval (Graphify) improve repository-level LLM question answering
-compared with semantic vector retrieval, for the kinds of questions a developer actually asks about
+compared with semantic vector retrieval — and how much does either actually buy you over an LLM
+given nothing but raw filesystem access, for the kinds of questions a developer actually asks about
 an unfamiliar codebase?
 
 ## Hypothesis
@@ -19,7 +20,11 @@ structurally, while a vector index only sees each chunk's semantic content in is
 representation of call/import/inheritance relationships between chunks. Vector retrieval should be
 more robust on **vocabulary-gap** questions — where the phrasing of the question shares little
 literal or structural overlap with the code's own identifiers — since it matches on meaning rather
-than exact structure.
+than exact structure. Both Graph and Vector should outperform Direct (no index at all) on repositories
+too large or too deep for a model to explore exhaustively within a bounded number of tool-call rounds —
+though Direct's actual quality is expected to depend heavily on how good the selected answer model is
+at agentic tool use in the first place, which is itself a real, worth-observing variable rather than a
+constant.
 
 ## Interaction model: chat, not a batch experiment form
 
@@ -27,9 +32,9 @@ The tool's UI deliberately mirrors the product app's own chat experience (reposi
 list + chat pane) rather than a separate "configure an experiment, click Run, view a results dump"
 screen. A research chat session **is** a `research_experiments` row; indexing happens once per
 repository (`ExperimentRunner.IndexAsync`, triggered by "Index Repository"), and from then on every
-typed question is one chat turn that runs both strategies and renders a Graph answer card side by
-side with a Vector answer card — auto-saved as it happens, with inline 0–3 scoring buttons on each
-card writing straight to `llm_answers.score` on click (no separate "Save Results" step).
+typed question is one chat turn that runs every configured strategy and renders one answer card per
+method side by side (Graph, Vector, and Direct) — auto-saved as it happens, with inline 0–3 scoring
+buttons on each card writing straight to `llm_answers.score` on click (no separate "Save Results" step).
 `ExperimentRunner.RunQuestionAsync` reuses the already-indexed strategies rather than re-indexing per
 question, which matters specifically because a chat session can run many turns.
 
@@ -120,6 +125,41 @@ Also verified: running `SqliteVecIndex` and `LangChainVectorIndex` back-to-back 
 (both ultimately touch native SQLite, via different paths — `Microsoft.Data.Sqlite` with an extension
 load, versus LangChain's own SQLite usage) caused no provider conflict — confirmed by actually indexing
 and querying with all four backends sequentially in one running process before calling this done.
+
+### Method C — Direct (no index at all)
+
+```text
+question → answer model explores the repository itself via grep/glob/read, one action per round → answer
+```
+
+Implemented in `GrepGlobReadRetrievalStrategy`. `IndexRepositoryAsync` is a genuine no-op — no
+Graphify, no chunking, no embeddings, zero indexing cost, which is itself a real, meaningful number in
+the comparison. `RetrieveContextAsync` runs a bounded (max 6 rounds) plain-text ReAct-style loop
+against the selected answer model: a system prompt describes three real tools —
+`grep <text>` (case-insensitive substring search across the repository), `glob <pattern>` (file
+listing), `read <path> <start> <end>` (a bounded line range of one file) — and the model itself decides
+every search term, every file to read, and when it has enough context; nothing is hinted or seeded by
+this tool. Each parsed `ACTION:` line is executed for real against the actual repository (with a
+path-traversal guard so a model-supplied path can't escape the repository root), and the result comes
+back as an `OBSERVATION:` for the next round.
+
+Deliberately not using each provider's native function-calling API — tool-calling support and
+reliability vary too much across Ollama/Gemini/OpenRouter/xAI and whatever specific model is selected,
+so a plain-text protocol works uniformly regardless of provider. The accumulated transcript becomes the
+"context" handed to the same final-answer prompt template every other method uses, keeping the
+comparison fair (identical instructions, identical "don't answer beyond this context" constraint) —
+the ReAct loop's own draft answer, if any, is never used directly.
+
+**Verified real result, not hypothetical**: on a real run against this repository (`medgemma:latest` as
+the answer model, question "How does authentication work in this codebase?"), Graph and Vector both
+found the real credential-storage code; Direct explored shallowly (touched a single file,
+`OpenAiCompatibleProvider.cs`, finished in under a second) and answered based on a Bearer-token detail
+from that one file rather than the actual `ICredentialStore`/`WindowsCredentialStore` implementation
+Graph and Vector both surfaced. This isn't a bug in the strategy — it's real evidence that Direct's
+quality depends heavily on the selected answer model's own agentic tool-use ability, not just on
+whether it's given tools at all. A stronger tool-following model would be expected to explore more
+rounds before answering; this is exactly the kind of model-dependent variable the comparison is meant
+to expose, not hide behind a fixed baseline number.
 
 ## Evaluation metrics
 

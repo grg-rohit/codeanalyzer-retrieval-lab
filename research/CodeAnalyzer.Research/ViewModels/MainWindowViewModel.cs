@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -8,6 +9,7 @@ using System.Text;
 using System.Threading.Tasks;
 using CodeAnalyzer.Research.Evaluation;
 using CodeAnalyzer.Research.Models;
+using CodeAnalyzer.Research.Persistence;
 using CodeAnalyzer.Research.Retrieval;
 using CodeAnalyzer.Research.Services;
 using CodeAnalyzer.Research.Services.Credentials;
@@ -22,15 +24,71 @@ public partial class MainWindowViewModel : ObservableObject
     private readonly IFilePickerService _filePicker;
     private readonly ICredentialStore _credentialStore = CredentialStoreFactory.Create();
     private HttpClient? _httpClient;
+    private IVectorIndex? _currentVectorIndex;
 
     public MainWindowViewModel(IFilePickerService filePicker)
     {
         _filePicker = filePicker;
         Chat = new ResearchChatViewModel();
+        Chat.PropertyChanged += OnChatPropertyChanged;
         _ = LoadAnswerProviderStateAsync();
+        _ = InitializeAsync();
     }
 
     public ResearchChatViewModel Chat { get; }
+
+    /// <summary>
+    /// Loads every past session (across every repository) up front, then
+    /// auto-selects the most recent one — Sessions is ordered newest-first,
+    /// so this is "reopen where you left off" the same way the product app
+    /// remembers and reopens its last repository on startup, except here
+    /// each session already carries its own repository, so selecting it
+    /// (handled by OnChatPropertyChanged below) naturally restores both the
+    /// conversation and its repo/index state together.
+    /// </summary>
+    private async Task InitializeAsync()
+    {
+        Chat.LoadAllSessions();
+        if (Chat.Sessions.Count > 0)
+            Chat.SelectedSession = Chat.Sessions[0];
+    }
+
+    /// <summary>
+    /// Clicking a session for a repository other than the currently active
+    /// one — whether by hand or via InitializeAsync's own startup
+    /// selection above — should load that repository and get it indexed
+    /// automatically, matching a normal chat app (open a conversation, it
+    /// just works) instead of requiring a manual Select Folder + Index
+    /// Repository first. Ignores every other property change; only reacts
+    /// to SelectedSession.
+    /// </summary>
+    private async void OnChatPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(ResearchChatViewModel.SelectedSession))
+            return;
+
+        var session = Chat.SelectedSession;
+        if (session is null || session.Repository == RepositoryPath)
+            return;
+
+        if (!Directory.Exists(session.Repository))
+        {
+            IndexStatusText = $"Repository no longer exists: {session.Repository}";
+            return;
+        }
+
+        _currentVectorIndex?.Dispose();
+        _currentVectorIndex = null;
+        GraphSource = null;
+        IsGraphVisible = false;
+
+        RepositoryPath = session.Repository;
+        RepositoryPathDisplay = session.Repository;
+        Chat.PrepareForRepositorySwitch(session.Repository);
+
+        if (IndexRepositoryCommand.CanExecute(null))
+            await IndexRepositoryCommand.ExecuteAsync(null);
+    }
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(IndexRepositoryCommand))]
@@ -69,20 +127,61 @@ public partial class MainWindowViewModel : ObservableObject
         if (!langChain) IsLangChainBackendSelected = false;
     }
 
-    private IVectorIndex BuildVectorIndex() => this switch
+    /// <summary>
+    /// sqlite-vec and LangChain are pointed at a real on-disk cache file
+    /// (keyed by repository + embedding model + backend) instead of
+    /// ":memory:" when a repository is selected, so a repeat "Index
+    /// Repository" — including after an app restart — can reuse existing
+    /// embeddings instead of recomputing them; VectorRetrievalStrategy
+    /// skips re-embedding automatically once it sees Count > 0. In-memory
+    /// and FAISS stay session-only by deliberate choice (see
+    /// docs/research-architecture.md) — no cache file, no reuse.
+    /// </summary>
+    private IVectorIndex BuildVectorIndex()
     {
-        { IsSqliteVecBackendSelected: true } => new SqliteVecIndex(),
-        { IsFaissBackendSelected: true } => new FaissVectorIndex(),
-        { IsLangChainBackendSelected: true } => new LangChainVectorIndex(),
-        _ => new InMemoryVectorIndex(),
-    };
+        if (RepositoryPath is null)
+            return new InMemoryVectorIndex(); // shouldn't happen — CanIndexRepository requires a path — but never construct a cache path from null.
+
+        if (IsSqliteVecBackendSelected)
+        {
+            var dbPath = VectorIndexCache.GetDatabasePath(RepositoryPath, EmbeddingModel, "sqlite-vec");
+            return new SqliteVecIndex(dbPath);
+        }
+
+        if (IsLangChainBackendSelected)
+        {
+            var dbPath = VectorIndexCache.GetDatabasePath(RepositoryPath, EmbeddingModel, "langchain");
+            var manifest = VectorIndexCache.TryReadManifest(RepositoryPath, EmbeddingModel, "langchain");
+            return new LangChainVectorIndex(dbPath, manifest?.ChunkCount);
+        }
+
+        if (IsFaissBackendSelected)
+            return new FaissVectorIndex();
+
+        return new InMemoryVectorIndex();
+    }
+
+    private void WriteVectorCacheManifestIfApplicable(IVectorIndex vectorIndex)
+    {
+        if (RepositoryPath is null || vectorIndex.Count == 0)
+            return;
+
+        if (vectorIndex.BackendName is not ("sqlite-vec" or "langchain"))
+            return; // in-memory/FAISS are never cached to disk.
+
+        VectorIndexCache.WriteManifest(new VectorIndexCacheManifest(
+            RepositoryPath, EmbeddingModel, vectorIndex.BackendName, vectorIndex.Count, DateTimeOffset.Now));
+    }
 
     // --- Answer model: which provider actually writes both the Graph and
     // Vector answer for every turn. One provider for both sides, always —
     // see ExperimentRunner's own doc comment for why mixing LLMs would
     // break the comparison this tool exists to make. ---
 
-    [ObservableProperty] private bool _isOllamaAnswerSelected = true;
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(StopAnswerModelCommand))]
+    [NotifyCanExecuteChangedFor(nameof(InstallAnswerModelCommand))]
+    private bool _isOllamaAnswerSelected = true;
     [ObservableProperty] private bool _isGeminiAnswerSelected;
     [ObservableProperty] private bool _isOpenRouterAnswerSelected;
     [ObservableProperty] private bool _isXaiAnswerSelected;
@@ -100,8 +199,115 @@ public partial class MainWindowViewModel : ObservableObject
         if (!xai) IsXaiAnswerSelected = false;
     }
 
+    /// <summary>Suggestions for the Ollama answer-model dropdown — a curated list of real, commonly-used code models, not exhaustive. The field stays free-text editable (ComboBox IsEditable) since a freshly-released model won't be in this list yet. Each option tracks its own IsInstalled so the dropdown can show a checkmark per model without requiring you to select each one to find out.</summary>
+    public ObservableCollection<OllamaModelOption> AnswerModelOptions { get; } =
+    [
+        new("qwen3-coder:30b"), new("codestral:22b"), new("deepseek-coder:33b"), new("deepseek-coder-v2:16b"),
+        new("qwen2.5-coder:14b"), new("codellama:13b"), new("qwen2.5-coder:7b"), new("qwen3:8b"),
+        new("codellama:7b"), new("qwen2.5-coder:1.5b"), new("deepseek-coder:1.3b"),
+    ];
+
     [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(InstallAnswerModelCommand))]
     private string _answerModel = "medgemma:latest";
+
+    partial void OnAnswerModelChanged(string value)
+    {
+        if (IsOllamaAnswerSelected)
+            _ = CheckAnswerModelInstalledAsync();
+    }
+
+    /// <summary>Assumed installed until proven otherwise — avoids flashing an "Install" button on every load/switch before the real check comes back.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(InstallAnswerModelCommand))]
+    private bool _isAnswerModelInstalled = true;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(InstallAnswerModelCommand))]
+    [NotifyCanExecuteChangedFor(nameof(CancelInstallCommand))]
+    private bool _isInstallingAnswerModel;
+
+    [ObservableProperty]
+    private string _installProgressText = string.Empty;
+
+    [ObservableProperty]
+    private double _installProgressPercent;
+
+    [ObservableProperty]
+    private bool _isInstallProgressIndeterminate = true;
+
+    private System.Threading.CancellationTokenSource? _installCts;
+
+    private async Task CheckAnswerModelInstalledAsync()
+    {
+        if (!IsOllamaAnswerSelected)
+            return;
+
+        try
+        {
+            using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            var installed = await new OllamaProvider(httpClient).GetModelsAsync();
+
+            // One /api/tags call updates both the current field's status
+            // and every suggestion's own checkmark, instead of a separate
+            // request per dropdown entry.
+            foreach (var option in AnswerModelOptions)
+                option.IsInstalled = installed.Contains(option.Name, StringComparer.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrWhiteSpace(AnswerModel))
+                IsAnswerModelInstalled = installed.Contains(AnswerModel.Trim(), StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            // Ollama unreachable or the check itself failed — fail open
+            // rather than showing a misleading "not installed" prompt for
+            // a reason unrelated to whether the model is actually there.
+            IsAnswerModelInstalled = true;
+        }
+    }
+
+    private bool CanInstallAnswerModel() => IsOllamaAnswerSelected && !IsAnswerModelInstalled && !IsInstallingAnswerModel;
+
+    [RelayCommand(CanExecute = nameof(CanInstallAnswerModel))]
+    private async Task InstallAnswerModelAsync()
+    {
+        IsInstallingAnswerModel = true;
+        IsInstallProgressIndeterminate = true;
+        InstallProgressText = "Starting…";
+        _installCts = new System.Threading.CancellationTokenSource();
+        try
+        {
+            using var httpClient = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+            var progress = new Progress<PullProgress>(p =>
+            {
+                InstallProgressText = p.StatusText;
+                IsInstallProgressIndeterminate = p.Percent is null;
+                InstallProgressPercent = p.Percent ?? 0;
+            });
+            await OllamaModelControl.PullAsync(httpClient, AnswerModel, progress, cancellationToken: _installCts.Token);
+            InstallProgressText = $"Installed {AnswerModel}.";
+            await CheckAnswerModelInstalledAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            InstallProgressText = "Install cancelled.";
+        }
+        catch (Exception ex)
+        {
+            InstallProgressText = $"Install failed: {ex.Message}";
+        }
+        finally
+        {
+            IsInstallingAnswerModel = false;
+            _installCts.Dispose();
+            _installCts = null;
+        }
+    }
+
+    private bool CanCancelInstall() => IsInstallingAnswerModel;
+
+    [RelayCommand(CanExecute = nameof(CanCancelInstall))]
+    private void CancelInstall() => _installCts?.Cancel();
 
     /// <summary>Hosted providers only — loaded from/saved to the OS credential store, never research.db. Empty/unused for Ollama.</summary>
     [ObservableProperty]
@@ -159,6 +365,13 @@ public partial class MainWindowViewModel : ObservableObject
 
         var credentialKey = AnswerCredentialKey;
         AnswerApiKey = credentialKey is null ? string.Empty : await _credentialStore.GetAsync(credentialKey) ?? string.Empty;
+
+        // AnswerModel's own OnChanged only fires when the text actually
+        // changes — switching back to a provider whose model name didn't
+        // change (e.g. Gemini -> Ollama -> Gemini -> Ollama, always
+        // "medgemma:latest") would otherwise skip the installed check.
+        if (IsOllamaAnswerSelected)
+            await CheckAnswerModelInstalledAsync();
     }
 
     [RelayCommand]
@@ -202,6 +415,52 @@ public partial class MainWindowViewModel : ObservableObject
     }
 
     [ObservableProperty]
+    private string _stopModelStatus = string.Empty;
+
+    /// <summary>
+    /// Unloads the Ollama model right now, without needing a terminal or a
+    /// full Ollama restart — added after a real runner-subprocess failure
+    /// during this branch's own development (a stuck embedding-model
+    /// runner returning 400s on every request until Ollama was restarted;
+    /// `ollama stop <model>` — or the equivalent HTTP call this uses —
+    /// clears the same stuck state without the heavier restart).
+    /// </summary>
+    private bool CanStopAnswerModel() => IsOllamaAnswerSelected;
+
+    [RelayCommand(CanExecute = nameof(CanStopAnswerModel))]
+    private async Task StopAnswerModelAsync()
+    {
+        StopModelStatus = $"Stopping {AnswerModel}…";
+        try
+        {
+            using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            await OllamaModelControl.UnloadAsync(httpClient, AnswerModel);
+            StopModelStatus = $"Stopped {AnswerModel}.";
+        }
+        catch (Exception ex)
+        {
+            StopModelStatus = $"Couldn't stop {AnswerModel}: {ex.Message}";
+        }
+    }
+
+    /// <summary>Embedding always runs on Ollama regardless of which answer provider is selected, so this is never gated by IsOllamaAnswerSelected.</summary>
+    [RelayCommand]
+    private async Task StopEmbeddingModelAsync()
+    {
+        StopModelStatus = $"Stopping {EmbeddingModel}…";
+        try
+        {
+            using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            await OllamaModelControl.UnloadAsync(httpClient, EmbeddingModel);
+            StopModelStatus = $"Stopped {EmbeddingModel}.";
+        }
+        catch (Exception ex)
+        {
+            StopModelStatus = $"Couldn't stop {EmbeddingModel}: {ex.Message}";
+        }
+    }
+
+    [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(IndexRepositoryCommand))]
     [NotifyCanExecuteChangedFor(nameof(LoadBenchmarkCommand))]
     private bool _isIndexing;
@@ -212,13 +471,20 @@ public partial class MainWindowViewModel : ObservableObject
     [ObservableProperty]
     private string _progressLog = string.Empty;
 
+    /// <summary>The just-indexed repository's cached graph.html, embedded via the same Avalonia.Controls.WebView the product app uses — set after a successful index, cleared on repository switch or a failed index.</summary>
+    [ObservableProperty]
+    private Uri? _graphSource;
+
+    [ObservableProperty]
+    private bool _isGraphVisible;
+
     /// <summary>
-    /// Repurposed from a `graphify --help` dependency ping (which duplicated
-    /// what Index Repository's own failure message already says) into
-    /// something actually useful: hands the just-built graph.html to the
-    /// OS's default handler, same as double-clicking it in a file browser.
-    /// No embedded WebView — that's a separately-flagged, larger scope
-    /// decision this tool deliberately isn't taking on.
+    /// Originally external-only ("no embedded WebView — a separately-flagged,
+    /// larger scope decision this tool deliberately isn't taking on") — that
+    /// decision was reversed on request; the graph now embeds in-app via
+    /// GraphSource/IsGraphVisible above (same WebView package/pattern as the
+    /// product app), and this button still opens the same graph.html in the
+    /// OS's default browser as a secondary option for a bigger/detached view.
     /// </summary>
     private bool CanOpenGraphify() => RepositoryPath is not null;
 
@@ -258,9 +524,14 @@ public partial class MainWindowViewModel : ObservableObject
             return;
         }
 
+        _currentVectorIndex?.Dispose(); // switching repos would otherwise leave the previous repo's cache file connection open indefinitely
+        _currentVectorIndex = null;
+
         RepositoryPath = path;
         RepositoryPathDisplay = path;
         IndexStatusText = "Not indexed";
+        GraphSource = null;
+        IsGraphVisible = false;
         Chat.LoadForRepository(path);
     }
 
@@ -285,28 +556,88 @@ public partial class MainWindowViewModel : ObservableObject
             _httpClient?.Dispose();
             _httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
 
+            // Every previous index run's vectorIndex (sqlite-vec/LangChain
+            // both hold a real open SQLite file connection once pointed at
+            // a cache file) was never disposed on re-index before — harmless
+            // for the in-memory-only backends this was originally built
+            // with, but a real file lock the moment a persisted cache file
+            // is involved: re-indexing, or Rebuild Index trying to delete
+            // that same file, would fail while the old connection was still
+            // open. Found and fixed via a real cross-restart test, not
+            // assumed.
+            _currentVectorIndex?.Dispose();
             var vectorIndex = BuildVectorIndex();
+            _currentVectorIndex = vectorIndex;
             var vectorStrategy = new VectorRetrievalStrategy(EmbeddingModel, _httpClient, vectorIndex);
-
-            IReadOnlyList<IRetrievalStrategy> strategies = [new GraphRetrievalStrategy(), vectorStrategy];
             var answerProvider = BuildAnswerProvider(_httpClient);
+
+            IReadOnlyList<IRetrievalStrategy> strategies =
+            [
+                new GraphRetrievalStrategy(),
+                vectorStrategy,
+                new GrepGlobReadRetrievalStrategy(answerProvider, AnswerModel),
+            ];
             var runner = new ExperimentRunner(strategies, answerProvider, AnswerModel);
 
             var progress = new Progress<string>(line => ProgressLog += line + "\n");
             var stats = await runner.IndexAsync(RepositoryPath, progress);
+            WriteVectorCacheManifestIfApplicable(vectorIndex);
 
             Chat.SetActiveRunner(runner);
             Chat.SetIndexingStats(stats);
             IndexStatusText = $"Indexed (updated {DateTime.Now:g}). Graph via graphify, Vector via {vectorIndex.BackendName}.";
+
+            var graphHtmlPath = Path.Combine(RepositoryPath, "graphify-out", "graph.html");
+            if (File.Exists(graphHtmlPath))
+            {
+                GraphSource = new Uri(graphHtmlPath);
+                IsGraphVisible = true;
+            }
         }
         catch (Exception ex)
         {
             IndexStatusText = $"Indexing failed: {ex.Message}";
+            GraphSource = null;
+            IsGraphVisible = false;
         }
         finally
         {
             IsIndexing = false;
         }
+    }
+
+    /// <summary>
+    /// "Index Repository" now reuses an existing graph.json and/or vector
+    /// cache file when present. This forces a genuinely fresh index —
+    /// deletes graphify-out/ for the repo and the vector cache for
+    /// whichever backend is currently selected, then runs the normal
+    /// indexing flow. No staleness detection exists (real code changes
+    /// since the last index aren't noticed automatically) — this is the
+    /// only way to pick those up.
+    /// </summary>
+    [RelayCommand(CanExecute = nameof(CanIndexRepository))]
+    private async Task RebuildIndexAsync()
+    {
+        if (RepositoryPath is null)
+            return;
+
+        // Must dispose before deleting — the previous run's vectorIndex
+        // (if any) still holds the cache file open otherwise, and deleting
+        // an open SQLite file fails with a real IOException (found via a
+        // real Rebuild-after-Index test, not assumed).
+        _currentVectorIndex?.Dispose();
+        _currentVectorIndex = null;
+
+        var graphifyOutPath = Path.Combine(RepositoryPath, "graphify-out");
+        if (Directory.Exists(graphifyOutPath))
+            Directory.Delete(graphifyOutPath, recursive: true);
+
+        if (IsSqliteVecBackendSelected)
+            VectorIndexCache.DeleteCache(RepositoryPath, EmbeddingModel, "sqlite-vec");
+        else if (IsLangChainBackendSelected)
+            VectorIndexCache.DeleteCache(RepositoryPath, EmbeddingModel, "langchain");
+
+        await IndexRepositoryAsync();
     }
 
     private bool CanLoadBenchmark() => !IsIndexing && RepositoryPath is not null;
@@ -397,24 +728,23 @@ public partial class MainWindowViewModel : ObservableObject
             report.AppendLine($"| Chunks indexed | — | {stats.VectorChunks} |");
             report.AppendLine($"| Indexing time (ms) | {stats.GraphIndexingMs} | {stats.VectorIndexingMs} |");
             report.AppendLine($"| Backend | graphify | {stats.VectorBackend} |");
+            report.AppendLine("| Direct (grep/glob/read) | no pre-built index — 0ms | |");
             report.AppendLine();
         }
 
-        var graphAggregate = Chat.AggregateStats.FirstOrDefault(s => s.Method == "Graph");
-        var vectorAggregate = Chat.AggregateStats.FirstOrDefault(s => s.Method == "Vector");
-        if (graphAggregate is not null || vectorAggregate is not null)
+        if (Chat.AggregateStats.Count > 0)
         {
             report.AppendLine("## Comparison averages");
             report.AppendLine();
-            report.AppendLine("| | Graph | Vector |");
-            report.AppendLine("|---|---|---|");
-            report.AppendLine($"| Turns | {graphAggregate?.TurnCount ?? 0} | {vectorAggregate?.TurnCount ?? 0} |");
-            report.AppendLine($"| Avg latency (ms) | {FormatOrDash(graphAggregate?.AvgLatencyMs)} | {FormatOrDash(vectorAggregate?.AvgLatencyMs)} |");
-            report.AppendLine($"| Avg context tokens | {FormatOrDash(graphAggregate?.AvgContextTokens)} | {FormatOrDash(vectorAggregate?.AvgContextTokens)} |");
-            report.AppendLine($"| Avg file precision | {FormatOrDash(graphAggregate?.AvgFilePrecision)} | {FormatOrDash(vectorAggregate?.AvgFilePrecision)} |");
-            report.AppendLine($"| Avg file recall | {FormatOrDash(graphAggregate?.AvgFileRecall)} | {FormatOrDash(vectorAggregate?.AvgFileRecall)} |");
-            report.AppendLine($"| Avg symbol recall | {FormatOrDash(graphAggregate?.AvgSymbolRecall)} | {FormatOrDash(vectorAggregate?.AvgSymbolRecall)} |");
-            report.AppendLine($"| Avg score (0-3) | {FormatOrDash(graphAggregate?.AvgScore)} | {FormatOrDash(vectorAggregate?.AvgScore)} |");
+            report.AppendLine("| | " + string.Join(" | ", Chat.AggregateStats.Select(s => s.Method)) + " |");
+            report.AppendLine("|---|" + string.Concat(Chat.AggregateStats.Select(_ => "---|")));
+            report.AppendLine("| Turns | " + string.Join(" | ", Chat.AggregateStats.Select(s => s.TurnCount)) + " |");
+            report.AppendLine("| Avg latency (ms) | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgLatencyMs))) + " |");
+            report.AppendLine("| Avg context tokens | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgContextTokens))) + " |");
+            report.AppendLine("| Avg file precision | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgFilePrecision))) + " |");
+            report.AppendLine("| Avg file recall | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgFileRecall))) + " |");
+            report.AppendLine("| Avg symbol recall | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgSymbolRecall))) + " |");
+            report.AppendLine("| Avg score (0-3) | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgScore))) + " |");
             report.AppendLine();
         }
 
@@ -423,14 +753,13 @@ public partial class MainWindowViewModel : ObservableObject
         {
             report.AppendLine();
             report.AppendLine($"### {turn.Question}");
-            report.AppendLine();
-            report.AppendLine($"**Graph** — {turn.Graph.LatencyMs}ms, {turn.Graph.ContextTokens} tokens, files touched: {turn.Graph.SourcesDisplay}");
-            report.AppendLine();
-            report.AppendLine(turn.Graph.Answer);
-            report.AppendLine();
-            report.AppendLine($"**Vector** — {turn.Vector.LatencyMs}ms, {turn.Vector.ContextTokens} tokens, files touched: {turn.Vector.SourcesDisplay}");
-            report.AppendLine();
-            report.AppendLine(turn.Vector.Answer);
+            foreach (var answer in turn.Answers)
+            {
+                report.AppendLine();
+                report.AppendLine($"**{answer.MethodLabel}** — {answer.LatencyMs}ms, {answer.ContextTokens} tokens, files touched: {answer.SourcesDisplay}");
+                report.AppendLine();
+                report.AppendLine(answer.Answer);
+            }
         }
 
         return report.ToString();

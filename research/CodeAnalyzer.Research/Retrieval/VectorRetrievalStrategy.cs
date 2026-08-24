@@ -33,6 +33,14 @@ public sealed class VectorRetrievalStrategy(string embeddingModel, HttpClient ht
 
     public async Task IndexRepositoryAsync(string repositoryPath, CancellationToken cancellationToken = default)
     {
+        // vectorIndex.Count > 0 before any AddAsync call on this instance
+        // only happens when it was constructed against an existing cache
+        // file that already had rows (see SqliteVecIndex/LangChainVectorIndex's
+        // own reload-on-construction logic) — re-chunking and re-embedding
+        // the whole repository again would be redundant and slow.
+        if (vectorIndex.Count > 0)
+            return;
+
         var chunks = CodeChunker.ChunkRepository(repositoryPath).ToList();
 
         const int batchSize = 16;
