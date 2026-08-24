@@ -11,7 +11,8 @@ public sealed record ChatSessionSummary(string Id, string Name, string Repositor
 
 public sealed record SavedAnswer(
     string Method, IReadOnlyList<string> Sources, int ContextTokens, long LatencyMs, string Answer,
-    double FilePrecision, double FileRecall, double SymbolRecall, string? VectorBackend, int? Score);
+    double FilePrecision, double FileRecall, double SymbolRecall, string? VectorBackend, int? Score,
+    IReadOnlyList<string> ExecutionLog);
 
 /// <summary>Answers in strategy-run order (Graph, Vector, Direct, ...) — however many methods ran for this turn, not a fixed count.</summary>
 public sealed record SavedTurn(string QuestionId, string Question, IReadOnlyList<SavedAnswer> Answers);
@@ -195,12 +196,19 @@ public sealed class ResearchChatRepository
             ? backendProp.GetString()
             : null;
 
+        // Old rows saved before Hybrid existed simply have no "executionLog"
+        // key — that parses fine as an empty list, no backfill needed.
+        var executionLog = root.TryGetProperty("executionLog", out var logProp) && logProp.ValueKind == JsonValueKind.Array
+            ? logProp.EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToList()
+            : new List<string>();
+
         double ReadDouble(string name) =>
             root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.Number ? prop.GetDouble() : double.NaN;
 
         return new SavedAnswer(
             method, sources, contextTokens, latencyMs, answerText,
-            ReadDouble("filePrecision"), ReadDouble("fileRecall"), ReadDouble("symbolRecall"), vectorBackend, score);
+            ReadDouble("filePrecision"), ReadDouble("fileRecall"), ReadDouble("symbolRecall"), vectorBackend, score,
+            executionLog);
     }
 
     /// <summary>Averages latency/tokens/precision/recall/score per method across every turn in one session.</summary>
@@ -309,6 +317,7 @@ public sealed class ResearchChatRepository
                 filePrecision = double.IsNaN(result.FilePrecision) ? (double?)null : result.FilePrecision,
                 fileRecall = double.IsNaN(result.FileRecall) ? (double?)null : result.FileRecall,
                 symbolRecall = double.IsNaN(result.SymbolRecall) ? (double?)null : result.SymbolRecall,
+                executionLog = result.ExecutionLog,
             }));
             command.Parameters.AddWithValue("$contextTokens", result.ContextTokens);
             command.Parameters.AddWithValue("$latencyMs", result.LatencyMs);

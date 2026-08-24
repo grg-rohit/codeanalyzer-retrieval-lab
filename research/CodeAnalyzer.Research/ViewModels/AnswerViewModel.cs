@@ -24,6 +24,10 @@ public sealed partial class AnswerViewModel(ResearchChatRepository repository, s
 
     public double SymbolRecall { get; init; }
 
+    public required IReadOnlyList<string> ExecutionLog { get; init; }
+
+    public bool HasExecutionLog => ExecutionLog.Count > 0;
+
     [ObservableProperty]
     private int? _score;
 

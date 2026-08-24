@@ -33,15 +33,22 @@ public sealed class VectorRetrievalStrategy(string embeddingModel, HttpClient ht
 
     public async Task IndexRepositoryAsync(string repositoryPath, CancellationToken cancellationToken = default)
     {
-        // vectorIndex.Count > 0 before any AddAsync call on this instance
-        // only happens when it was constructed against an existing cache
-        // file that already had rows (see SqliteVecIndex/LangChainVectorIndex's
-        // own reload-on-construction logic) — re-chunking and re-embedding
-        // the whole repository again would be redundant and slow.
-        if (vectorIndex.Count > 0)
-            return;
-
-        var chunks = CodeChunker.ChunkRepository(repositoryPath).ToList();
+        // Resume rather than restart. vectorIndex.Count > 0 at entry means
+        // either a real prior full index (this call then adds nothing more,
+        // since every chunk is already present) or a PARTIAL one left behind
+        // by a retry after a mid-run failure — MainWindowViewModel keeps the
+        // same vectorIndex instance alive across a same-session retry
+        // instead of discarding it, specifically so this can resume.
+        // CodeChunker.ChunkRepository is a deterministic, ordered walk (no
+        // randomness, same repo content -> same order), so skipping the
+        // first `alreadyIndexed` chunks correctly continues where a failed
+        // attempt left off. The previous behavior (`if (Count > 0) return;`)
+        // treated ANY existing progress as "fully done," silently leaving a
+        // partially-indexed repository stuck incomplete on every retry — a
+        // real bug found via a live embedding failure partway through a
+        // large repository.
+        var alreadyIndexed = vectorIndex.Count;
+        var chunks = CodeChunker.ChunkRepository(repositoryPath).Skip(alreadyIndexed).ToList();
 
         const int batchSize = 16;
         for (var i = 0; i < chunks.Count; i += batchSize)

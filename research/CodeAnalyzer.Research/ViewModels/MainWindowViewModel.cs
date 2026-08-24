@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using CodeAnalyzer.Research.Evaluation;
 using CodeAnalyzer.Research.Models;
@@ -25,6 +26,7 @@ public partial class MainWindowViewModel : ObservableObject
     private readonly ICredentialStore _credentialStore = CredentialStoreFactory.Create();
     private HttpClient? _httpClient;
     private IVectorIndex? _currentVectorIndex;
+    private string? _currentVectorIndexEmbeddingModel; // which EmbeddingModel _currentVectorIndex was built for — a same-session retry only reuses it when this still matches
 
     public MainWindowViewModel(IFilePickerService filePicker)
     {
@@ -79,6 +81,7 @@ public partial class MainWindowViewModel : ObservableObject
 
         _currentVectorIndex?.Dispose();
         _currentVectorIndex = null;
+        _currentVectorIndexEmbeddingModel = null;
         GraphSource = null;
         IsGraphVisible = false;
 
@@ -92,6 +95,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(IndexRepositoryCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RebuildIndexCommand))]
     [NotifyCanExecuteChangedFor(nameof(LoadBenchmarkCommand))]
     [NotifyCanExecuteChangedFor(nameof(OpenGraphifyCommand))]
     private string? _repositoryPath;
@@ -460,10 +464,48 @@ public partial class MainWindowViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// Called from MainWindow's Closing handler — unloads whatever Ollama
+    /// model(s) are actually loaded so nothing lingers in memory after the
+    /// app exits. Deliberately not the StopAnswerModelAsync/
+    /// StopEmbeddingModelAsync commands above: those set StopModelStatus for
+    /// a visible button click, which is pointless on the way out (no UI
+    /// left to see it), and StopAnswerModelAsync is gated behind
+    /// RelayCommand's CanExecute machinery, which isn't needed for a direct
+    /// call. Bounded to ~3s total via one shared CancellationTokenSource —
+    /// closing the window must never hang waiting on an unresponsive Ollama
+    /// daemon, and everything here is best-effort (all failures swallowed).
+    /// </summary>
+    internal async Task UnloadModelsOnExitAsync()
+    {
+        try
+        {
+            using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+
+            var tasks = new List<Task>
+            {
+                OllamaModelControl.UnloadAsync(httpClient, EmbeddingModel, cancellationToken: cts.Token),
+            };
+            if (IsOllamaAnswerSelected)
+                tasks.Add(OllamaModelControl.UnloadAsync(httpClient, AnswerModel, cancellationToken: cts.Token));
+
+            await Task.WhenAll(tasks);
+        }
+        catch
+        {
+            // Best-effort — a failed/timed-out unload must never block the window from closing.
+        }
+    }
+
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(IndexRepositoryCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RebuildIndexCommand))]
+    [NotifyCanExecuteChangedFor(nameof(CancelIndexingCommand))]
     [NotifyCanExecuteChangedFor(nameof(LoadBenchmarkCommand))]
     private bool _isIndexing;
+
+    private CancellationTokenSource? _indexingCts;
 
     [ObservableProperty]
     private string _indexStatusText = "Not indexed";
@@ -545,7 +587,10 @@ public partial class MainWindowViewModel : ObservableObject
 
         IsIndexing = true;
         ProgressLog = string.Empty;
-        IndexStatusText = "Indexing…";
+        IndexStatusText = "Indexing...";
+        _indexingCts?.Dispose();
+        _indexingCts = new CancellationTokenSource();
+        var cancellationToken = _indexingCts.Token;
 
         try
         {
@@ -556,18 +601,68 @@ public partial class MainWindowViewModel : ObservableObject
             _httpClient?.Dispose();
             _httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
 
-            // Every previous index run's vectorIndex (sqlite-vec/LangChain
-            // both hold a real open SQLite file connection once pointed at
-            // a cache file) was never disposed on re-index before — harmless
-            // for the in-memory-only backends this was originally built
-            // with, but a real file lock the moment a persisted cache file
-            // is involved: re-indexing, or Rebuild Index trying to delete
-            // that same file, would fail while the old connection was still
-            // open. Found and fixed via a real cross-restart test, not
-            // assumed.
-            _currentVectorIndex?.Dispose();
-            var vectorIndex = BuildVectorIndex();
-            _currentVectorIndex = vectorIndex;
+            // Real bug found via live testing: indexing needs to spawn a
+            // fresh Ollama runner for the embedding model, and this GPU's
+            // 8GB VRAM has little headroom — if the answer model (often
+            // much larger, e.g. a 14B model) is still resident from a
+            // recent chat turn, the embedding runner can fail to spawn
+            // with a "dial tcp ... failed to respond" error, and stopping
+            // only the embedding model (unrelated runner) doesn't fix it.
+            // Unload the answer model first, best-effort — indexing
+            // proceeds regardless of whether this succeeds.
+            if (IsOllamaAnswerSelected)
+            {
+                ProgressLog += $"Freeing GPU memory: stopping {AnswerModel}...\n";
+                try
+                {
+                    await OllamaModelControl.UnloadAsync(_httpClient, AnswerModel, cancellationToken: cancellationToken);
+                }
+                catch
+                {
+                    // Best-effort — indexing shouldn't fail just because the answer model wasn't loaded or couldn't be stopped.
+                }
+            }
+
+            // Real bug found via a live embedding failure partway through a
+            // large repository: this used to unconditionally dispose and
+            // rebuild a fresh vectorIndex on every "Index Repository"
+            // click, including a retry right after a failure — throwing
+            // away every chunk already embedded (in-memory/FAISS have no
+            // file to reload from, so this meant a full restart every
+            // time) and, worse, compounding load on an already-struggling
+            // Ollama runner. Now reuses the existing instance across a
+            // same-session retry when the backend/model haven't changed,
+            // so VectorRetrievalStrategy's own resume-from-Count logic
+            // (see that file) can pick up where a failed attempt left off
+            // instead of starting over. Rebuild Index still forces a fresh
+            // instance (it already nulls _currentVectorIndex itself before
+            // calling this), and switching repository/embedding
+            // model/backend correctly invalidates the old instance too.
+            var desiredBackendName = IsSqliteVecBackendSelected ? "sqlite-vec"
+                : IsLangChainBackendSelected ? "langchain"
+                : IsFaissBackendSelected ? "faiss"
+                : "in-memory";
+            var canReuseExistingVectorIndex = _currentVectorIndex is not null
+                && _currentVectorIndex.BackendName == desiredBackendName
+                && _currentVectorIndexEmbeddingModel == EmbeddingModel;
+
+            IVectorIndex vectorIndex;
+            if (canReuseExistingVectorIndex)
+            {
+                vectorIndex = _currentVectorIndex!;
+            }
+            else
+            {
+                // sqlite-vec/LangChain both hold a real open SQLite file
+                // connection once pointed at a cache file — must dispose the
+                // old one before building a new one, or a leftover open
+                // connection can cause a real file-lock IOException later
+                // (found via a real cross-restart test, not assumed).
+                _currentVectorIndex?.Dispose();
+                vectorIndex = BuildVectorIndex();
+                _currentVectorIndex = vectorIndex;
+                _currentVectorIndexEmbeddingModel = EmbeddingModel;
+            }
             var vectorStrategy = new VectorRetrievalStrategy(EmbeddingModel, _httpClient, vectorIndex);
             var answerProvider = BuildAnswerProvider(_httpClient);
 
@@ -576,11 +671,12 @@ public partial class MainWindowViewModel : ObservableObject
                 new GraphRetrievalStrategy(),
                 vectorStrategy,
                 new GrepGlobReadRetrievalStrategy(answerProvider, AnswerModel),
+                new HybridRetrievalStrategy(EmbeddingModel, _httpClient, answerProvider, AnswerModel),
             ];
             var runner = new ExperimentRunner(strategies, answerProvider, AnswerModel);
 
             var progress = new Progress<string>(line => ProgressLog += line + "\n");
-            var stats = await runner.IndexAsync(RepositoryPath, progress);
+            var stats = await runner.IndexAsync(RepositoryPath, progress, cancellationToken);
             WriteVectorCacheManifestIfApplicable(vectorIndex);
 
             Chat.SetActiveRunner(runner);
@@ -594,6 +690,12 @@ public partial class MainWindowViewModel : ObservableObject
                 IsGraphVisible = true;
             }
         }
+        catch (OperationCanceledException)
+        {
+            IndexStatusText = "Indexing cancelled. Continue Index will resume from saved progress.";
+            GraphSource = null;
+            IsGraphVisible = false;
+        }
         catch (Exception ex)
         {
             IndexStatusText = $"Indexing failed: {ex.Message}";
@@ -603,7 +705,18 @@ public partial class MainWindowViewModel : ObservableObject
         finally
         {
             IsIndexing = false;
+            _indexingCts?.Dispose();
+            _indexingCts = null;
         }
+    }
+
+    private bool CanCancelIndexing() => IsIndexing;
+
+    [RelayCommand(CanExecute = nameof(CanCancelIndexing))]
+    private void CancelIndexing()
+    {
+        IndexStatusText = "Cancelling indexing...";
+        _indexingCts?.Cancel();
     }
 
     /// <summary>
@@ -627,6 +740,7 @@ public partial class MainWindowViewModel : ObservableObject
         // real Rebuild-after-Index test, not assumed).
         _currentVectorIndex?.Dispose();
         _currentVectorIndex = null;
+        _currentVectorIndexEmbeddingModel = null;
 
         var graphifyOutPath = Path.Combine(RepositoryPath, "graphify-out");
         if (Directory.Exists(graphifyOutPath))
@@ -729,6 +843,7 @@ public partial class MainWindowViewModel : ObservableObject
             report.AppendLine($"| Indexing time (ms) | {stats.GraphIndexingMs} | {stats.VectorIndexingMs} |");
             report.AppendLine($"| Backend | graphify | {stats.VectorBackend} |");
             report.AppendLine("| Direct (grep/glob/read) | no pre-built index — 0ms | |");
+            report.AppendLine($"| Vector+Graph (Agentic) | indexing time: {stats.HybridIndexingMs}ms — no persisted index | | |");
             report.AppendLine();
         }
 

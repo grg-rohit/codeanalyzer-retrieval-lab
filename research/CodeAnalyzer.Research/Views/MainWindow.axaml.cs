@@ -7,6 +7,7 @@ namespace CodeAnalyzer.Research.Views;
 public partial class MainWindow : Window
 {
     private bool _isGraphPaneVisible = true;
+    private bool _closingForReal;
     private GridLength _lastGraphColumnWidth = new(1.1, GridUnitType.Star);
     private GridLength _lastGraphSplitterColumnWidth = new(5);
     private GridLength _lastChatColumnWidthBeforeGraphHidden = new(2, GridUnitType.Star);
@@ -21,6 +22,28 @@ public partial class MainWindow : Window
         // against, never the null-returning design-time stub.
         var filePicker = new AvaloniaFilePickerService(() => this);
         DataContext = new MainWindowViewModel(filePicker);
+
+        Closing += OnClosing;
+    }
+
+    /// <summary>
+    /// Unloads any loaded Ollama model(s) before the app actually exits, so
+    /// a model doesn't keep sitting in memory after the window closes. The
+    /// default ShutdownMode (OnMainWindowClose) can tear the process down
+    /// before an un-awaited HTTP call finishes, so this cancels the first
+    /// Closing, awaits the unload, then closes for real — verified against
+    /// the real Avalonia API that WindowClosingEventArgs.Cancel supports
+    /// exactly this pattern.
+    /// </summary>
+    private async void OnClosing(object? sender, WindowClosingEventArgs e)
+    {
+        if (_closingForReal)
+            return;
+
+        e.Cancel = true;
+        await ((MainWindowViewModel)DataContext!).UnloadModelsOnExitAsync();
+        _closingForReal = true;
+        Close();
     }
 
     /// <summary>

@@ -1,0 +1,429 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using CodeAnalyzer.Research.Embeddings;
+using CodeAnalyzer.Research.Models;
+using CodeAnalyzer.Research.Services.Providers;
+
+namespace CodeAnalyzer.Research.Retrieval;
+
+/// <summary>
+/// Method D — a 3-tier hybrid: Tier 1 uses Graphify to macro-prune the repo
+/// then a throwaway local vector index to score chunks only within that
+/// pruned set, producing a small candidate file list and a seed context.
+/// Tier 2 hands that seed to a bounded ReAct tool loop (same ACTION
+/// protocol as <see cref="GrepGlobReadRetrievalStrategy"/>) whose grep/glob
+/// are initially restricted to the candidate files. Tier 3 is that same
+/// loop after the model issues "ACTION: escalate" — the restriction lifts
+/// and grep/glob become repository-wide, recovering context Tier 1 missed
+/// (e.g. an unimported orphan file). Every tool call is logged for the
+/// UI's "tool execution log" — see GetExecutionLog().
+/// </summary>
+public sealed class HybridRetrievalStrategy(
+    string embeddingModel, HttpClient httpClient, ILLMProvider chatProvider, string chatModel) : IRetrievalStrategy
+{
+    private const int SeedTopK = 5;
+    private const int MaxToolRounds = 6;
+    private const int MaxMatches = 20;
+    private const int MaxMatchLineLength = 200;
+    private const int MaxReadLines = 200;
+
+    private static readonly HashSet<string> ExcludedDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bin", "obj", "node_modules", ".git", "dist", "build", "venv", ".venv", "__pycache__", "graphify-out",
+    };
+
+    private readonly GraphRetrievalStrategy _graphStrategy = new();
+    private readonly OllamaEmbeddingClient _embeddingClient = new(httpClient, embeddingModel);
+
+    private string? _repositoryPath;
+    private IReadOnlyList<string> _lastSources = [];
+    private List<string> _lastExecutionLog = [];
+
+    public string Name => "Vector+Graph (Agentic)";
+
+    public async Task IndexRepositoryAsync(string repositoryPath, CancellationToken cancellationToken = default)
+    {
+        _repositoryPath = repositoryPath;
+        await _graphStrategy.IndexRepositoryAsync(repositoryPath, cancellationToken);
+    }
+
+    public async Task<string> RetrieveContextAsync(string question, CancellationToken cancellationToken = default)
+    {
+        if (_repositoryPath is null)
+            throw new InvalidOperationException("IndexRepositoryAsync must run before RetrieveContextAsync.");
+
+        var log = new List<string>();
+        var touchedFiles = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // --- Tier 1: Graphify macro-prune, then a throwaway localized vector score ---
+        var graphContext = await _graphStrategy.RetrieveContextAsync(question, cancellationToken);
+        var graphFiles = _graphStrategy.GetRetrievedSources()
+            .Select(NormalizePath)
+            .ToList();
+        foreach (var file in graphFiles)
+            touchedFiles.Add(file);
+
+        var (seedFiles, seedContext) = await ScoreCandidateFilesAsync(graphFiles, question, cancellationToken);
+        foreach (var file in seedFiles)
+            touchedFiles.Add(file);
+
+        log.Add(seedFiles.Count == 0
+            ? "[RAG] Graph pruning found no candidate files — starting Tier 2/3 with no restriction."
+            : $"[RAG] Isolated {seedFiles.Count} candidate file(s): {string.Join(", ", seedFiles)}");
+
+        // --- Tier 2/3: bounded ReAct tool loop, initially restricted to seedFiles, escalatable to repo-wide ---
+        var allowedFiles = seedFiles.Count > 0 ? new HashSet<string>(seedFiles, StringComparer.OrdinalIgnoreCase) : null;
+        var hasEscalated = allowedFiles is null; // true immediately if Tier 1 found nothing — already unrestricted from round 0
+        var searchedSinceEscalation = false;
+        var transcript = new StringBuilder();
+        var messages = new List<ChatMessage>
+        {
+            new() { Role = "system", Content = BuildSystemPrompt(seedFiles) },
+            new() { Role = "user", Content = $"Question: {question}\n\nStart with the candidate files. Escalate only if they don't contain what you need." },
+        };
+
+        for (var round = 0; round < MaxToolRounds; round++)
+        {
+            var reply = await chatProvider.GenerateAsync(chatModel, messages, cancellationToken);
+            messages.Add(new ChatMessage { Role = "assistant", Content = reply });
+
+            var action = ParseAction(reply);
+            if (action is null)
+            {
+                // Real bug found via live testing: after escalating, a model
+                // can immediately give up with zero repository-wide
+                // searching — e.g. Tier 1 seeded a single unhelpful doc
+                // file, the one restricted grep against it failed, the
+                // model escalated, and its very next reply was a bare "I
+                // can't find this," never having actually searched the now-
+                // unlocked repository. Escalation exists specifically to
+                // recover from a poor Tier 1 seed — refuse to accept "done"
+                // until at least one real action has run in the unlocked
+                // scope, same spirit as the zero-action fix already applied
+                // to GrepGlobReadRetrievalStrategy (Direct).
+                if (hasEscalated && !searchedSinceEscalation && round < MaxToolRounds - 1)
+                {
+                    const string correction = "You escalated to repository-wide search but haven't actually searched yet. Issue at least one real grep/glob/read now — don't give up before trying.";
+                    transcript.Append($"[system] {correction}\n\n");
+                    messages.Add(new ChatMessage { Role = "user", Content = correction });
+                    continue;
+                }
+
+                transcript.Append(reply).Append('\n');
+                break;
+            }
+
+            if (action.Value.Verb == "escalate")
+            {
+                allowedFiles = null;
+                hasEscalated = true;
+                searchedSinceEscalation = false;
+                var reason = action.Value.Args;
+                log.Add($"[TOOL] Escalating to repository-wide search: {reason}");
+                var observation = "Scope unlocked — grep/glob now search the entire repository. Issue a real grep/glob/read next.";
+                transcript.Append($"ACTION: {action.Value.Raw}\n{observation}\n\n");
+                messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION:\n{observation}" });
+                continue;
+            }
+
+            var result = ExecuteAction(action.Value, allowedFiles, touchedFiles);
+            if (hasEscalated)
+                searchedSinceEscalation = true;
+            log.Add($"[TOOL] {action.Value.Verb} {action.Value.Args} -> {Summarize(result)}");
+            transcript.Append($"ACTION: {action.Value.Raw}\n{result}\n\n");
+            messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION:\n{result}" });
+        }
+
+        _lastSources = touchedFiles.ToList();
+        _lastExecutionLog = log;
+        return seedContext + "\n\n" + graphContext + "\n\n" + transcript;
+    }
+
+    public IReadOnlyList<string> GetRetrievedSources() => _lastSources;
+
+    public IReadOnlyList<string> GetExecutionLog() => _lastExecutionLog;
+
+    /// <summary>Tier 1b — chunks and embeds ONLY the graph-pruned candidate files, scores them with a throwaway InMemoryVectorIndex, returns the top files and their chunk text as seed context.</summary>
+    private async Task<(IReadOnlyList<string> Files, string Context)> ScoreCandidateFilesAsync(
+        IReadOnlyList<string> candidateFiles, string question, CancellationToken cancellationToken)
+    {
+        if (candidateFiles.Count == 0)
+            return ([], string.Empty);
+
+        var chunks = CodeChunker.ChunkFiles(_repositoryPath!, candidateFiles).ToList();
+        if (chunks.Count == 0)
+            return ([], string.Empty);
+
+        using var localIndex = new InMemoryVectorIndex();
+        const int batchSize = 16;
+        for (var i = 0; i < chunks.Count; i += batchSize)
+        {
+            var batch = chunks.Skip(i).Take(batchSize).ToList();
+            var vectors = await _embeddingClient.EmbedAsync(batch.Select(c => c.Text).ToList(), cancellationToken);
+            var items = batch.Zip(vectors, (chunk, vector) => (Chunk: chunk, Vector: vector)).ToList();
+            await localIndex.AddAsync(items, cancellationToken);
+        }
+
+        var queryVector = await _embeddingClient.EmbedOneAsync(question, cancellationToken);
+        var ranked = await localIndex.SearchAsync(queryVector, SeedTopK, cancellationToken);
+
+        var files = ranked.Select(r => r.Chunk.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var context = string.Join("\n\n", ranked.Select(r =>
+            $"{r.Chunk.FilePath} (lines {r.Chunk.StartLine}-{r.Chunk.EndLine}, distance {r.Distance:F3}):\n{r.Chunk.Text}"));
+        return (files, context);
+    }
+
+    private string BuildSystemPrompt(IReadOnlyList<string> seedFiles) => $"""
+        You are answering a question about a code repository. A macro-pruning pass (graph traversal +
+        localized vector scoring) already narrowed the repository down to these candidate files, ranked
+        by relevance:
+
+          {(seedFiles.Count == 0 ? "(none found — start with ACTION: escalate to search the whole repository)" : string.Join("\n  ", seedFiles))}
+
+        Use these actions, one per response, in exactly this format (the ACTION line and nothing else):
+
+          ACTION: grep <text>              - case-insensitive substring search, restricted to the candidate files above until you escalate
+          ACTION: glob <pattern>            - list files matching a wildcard, restricted the same way until you escalate
+          ACTION: read <path> <start> <end> - read lines <start>-<end> of any file (never restricted)
+          ACTION: escalate <reason>         - if the candidate files above don't contain what you need, unlock repository-wide grep/glob
+
+        Prefer the candidate files first — they were already narrowed down for you, so start there before
+        escalating. Escalate when grep/glob against the candidates genuinely comes up empty or clearly
+        points elsewhere (e.g. an unimported "orphan" file the candidates don't mention) — but also
+        escalate the moment you notice something INSIDE a candidate file that points outside it: a call to
+        a function, class, or import that isn't defined in any candidate file you've seen. That's a direct
+        signal the real answer lives in a file the macro-pruning pass missed — don't just answer based on
+        what's visible in the candidates alone when you've spotted a concrete lead pointing elsewhere.
+
+        Do not grep for the user's broad wording directly, such as "architecture", "how it works",
+        "explain", "overview", or "structure" — that's not how code is written, and will usually find
+        nothing. Instead search for concrete code signals: entrypoint files, route registration,
+        imports, class/function names, config usage, framework identifiers, dependency files.
+
+        Issue exactly one ACTION per response. Once you have enough context to answer (or after a few
+        rounds), respond with your answer as plain text with no ACTION line.
+        """;
+
+    private static (string Raw, string Verb, string Args)? ParseAction(string reply)
+    {
+        foreach (var line in reply.Split('\n'))
+        {
+            var trimmed = line.Trim();
+            if (!trimmed.StartsWith("ACTION:", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var rest = trimmed["ACTION:".Length..].Trim();
+            var spaceIndex = rest.IndexOf(' ');
+            if (spaceIndex < 0)
+                continue;
+
+            var verb = rest[..spaceIndex].Trim().ToLowerInvariant();
+            var args = StripWrappingQuotes(rest[(spaceIndex + 1)..].Trim());
+            if (verb is "grep" or "glob" or "read" or "escalate" && args.Length > 0)
+                return (rest, verb, args);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Models very commonly quote their own search terms (e.g. `ACTION: grep "architecture"`,
+    /// matching normal shell/grep conventions) — confirmed via a real run where every quoted
+    /// grep/glob silently matched nothing because the literal quote characters were part of the
+    /// pattern, which then drove spurious escalations instead of genuine "the candidates don't
+    /// have it" ones. Strip one layer of symmetric wrapping quotes before using the argument.
+    /// </summary>
+    private static string StripWrappingQuotes(string args) =>
+        args.Length >= 2 && ((args[0] == '"' && args[^1] == '"') || (args[0] == '\'' && args[^1] == '\''))
+            ? args[1..^1]
+            : args;
+
+    /// <summary>
+    /// Models also commonly format grep like a real shell command, with a leading flag
+    /// (e.g. `ACTION: grep -i "ffmpeg"`) — confirmed via a real run of
+    /// GrepGlobReadRetrievalStrategy's identical ACTION-parsing pattern, where "-i \"ffmpeg\""
+    /// was searched for literally, failing every time, since grep/glob here are already
+    /// case-insensitive substring search and have no flags to honor. Strips one leading
+    /// flag-shaped token ("-i", "--ignore-case", etc.) before the pattern, then re-applies
+    /// quote-stripping to whatever's left.
+    /// </summary>
+    private static string CleanSearchPattern(string args)
+    {
+        var spaceIndex = args.IndexOf(' ');
+        if (spaceIndex > 0)
+        {
+            var firstToken = args[..spaceIndex];
+            if (firstToken.Length is >= 2 and <= 15 && firstToken[0] == '-' && firstToken[1..].All(c => char.IsLetter(c) || c == '-'))
+                args = args[(spaceIndex + 1)..].TrimStart();
+        }
+        return StripWrappingQuotes(args);
+    }
+
+    private string ExecuteAction((string Raw, string Verb, string Args) action, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
+    {
+        try
+        {
+            return action.Verb switch
+            {
+                "grep" => Grep(CleanSearchPattern(action.Args), allowedFiles, touchedFiles),
+                "glob" => Glob(CleanSearchPattern(action.Args), allowedFiles, touchedFiles),
+                "read" => Read(action.Args, touchedFiles),
+                _ => "Unknown action.",
+            };
+        }
+        catch (Exception ex)
+        {
+            return $"Error: {ex.Message}";
+        }
+    }
+
+    /// <summary>Restricted (allowedFiles non-null): scans only the candidate files directly — cheap, matching Tier 2's "don't walk the whole repo" goal. Unrestricted (post-escalation): walks the whole tree, same as GrepGlobReadRetrievalStrategy.Grep.</summary>
+    private string Grep(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
+    {
+        var candidateFiles = allowedFiles is null
+            ? EnumerateFiles(_repositoryPath!).Select(f => Path.GetRelativePath(_repositoryPath!, f))
+            : allowedFiles;
+
+        var matches = new List<string>();
+        foreach (var relativePath in candidateFiles)
+        {
+            if (matches.Count >= MaxMatches)
+                break;
+
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(Path.Combine(_repositoryPath!, relativePath));
+            }
+            catch (IOException)
+            {
+                continue;
+            }
+
+            for (var i = 0; i < lines.Length && matches.Count < MaxMatches; i++)
+            {
+                if (lines[i].Contains(pattern, StringComparison.OrdinalIgnoreCase))
+                {
+                    var text = lines[i].Length > MaxMatchLineLength ? lines[i][..MaxMatchLineLength] + "…" : lines[i];
+                    matches.Add($"{relativePath}:{i + 1}: {text}");
+                    touchedFiles.Add(relativePath);
+                }
+            }
+        }
+
+        var scopeNote = allowedFiles is null ? string.Empty : " (restricted to candidate files — ACTION: escalate to search the whole repository)";
+        return matches.Count == 0
+            ? $"No matches for \"{pattern}\"{scopeNote}."
+            : string.Join('\n', matches) + (matches.Count >= MaxMatches ? "\n(truncated)" : string.Empty);
+    }
+
+    /// <summary>Restricted: filters the candidate files by name pattern directly, no tree walk. Unrestricted: walks the whole tree, same as GrepGlobReadRetrievalStrategy.Glob.</summary>
+    private string Glob(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
+    {
+        var filePattern = pattern.StartsWith("**/", StringComparison.Ordinal) ? pattern[3..] : pattern;
+
+        List<string> matches;
+        if (allowedFiles is null)
+        {
+            matches = EnumerateFiles(_repositoryPath!, filePattern)
+                .Select(f => Path.GetRelativePath(_repositoryPath!, f))
+                .Take(MaxMatches)
+                .ToList();
+        }
+        else
+        {
+            // Same filename-only matching Directory.EnumerateFiles(dir, filePattern) does in the
+            // unrestricted branch above — consistent behavior, just against the small candidate set.
+            matches = allowedFiles
+                .Where(f => System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(filePattern, Path.GetFileName(f)))
+                .Take(MaxMatches)
+                .ToList();
+        }
+
+        foreach (var relativePath in matches)
+            touchedFiles.Add(relativePath);
+
+        var scopeNote = allowedFiles is null ? string.Empty : " (restricted to candidate files — ACTION: escalate to search the whole repository)";
+        return matches.Count == 0 ? $"No files match \"{pattern}\"{scopeNote}." : string.Join('\n', matches);
+    }
+
+    private string Read(string args, SortedSet<string> touchedFiles)
+    {
+        var parts = args.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 3 || !int.TryParse(parts[^2], out var start) || !int.TryParse(parts[^1], out var end))
+            return "Usage: read <path> <start> <end>";
+
+        var relativePath = StripWrappingQuotes(string.Join(' ', parts[..^2]));
+        var fullPath = ResolveSafePath(relativePath);
+        if (fullPath is null)
+            return $"Refused: \"{relativePath}\" is outside the repository.";
+
+        if (!File.Exists(fullPath))
+            return $"File not found: {relativePath}";
+
+        var lines = File.ReadAllLines(fullPath);
+        var clampedStart = Math.Max(1, start);
+        var clampedEnd = Math.Min(lines.Length, Math.Min(end, clampedStart + MaxReadLines - 1));
+        if (clampedStart > lines.Length)
+            return $"{relativePath} only has {lines.Length} lines.";
+
+        touchedFiles.Add(relativePath);
+        var sb = new StringBuilder();
+        for (var i = clampedStart; i <= clampedEnd; i++)
+            sb.AppendLine($"{i}: {lines[i - 1]}");
+        return sb.ToString();
+    }
+
+    /// <summary>Same path-traversal guard as GrepGlobReadRetrievalStrategy.ResolveSafePath — the model's own tool arguments aren't trusted input.</summary>
+    private string? ResolveSafePath(string relativePath)
+    {
+        var repoFullPath = Path.GetFullPath(_repositoryPath!);
+        var candidate = Path.GetFullPath(Path.Combine(repoFullPath, relativePath));
+        return candidate.StartsWith(repoFullPath, StringComparison.OrdinalIgnoreCase) ? candidate : null;
+    }
+
+    private static string NormalizePath(string path) => path.Replace('/', Path.DirectorySeparatorChar);
+
+    private static string Summarize(string observation)
+    {
+        var firstLine = observation.Split('\n', 2)[0];
+        return firstLine.Length > 100 ? firstLine[..100] + "…" : firstLine;
+    }
+
+    private static IEnumerable<string> EnumerateFiles(string root, string filePattern = "*")
+    {
+        var stack = new Stack<string>();
+        stack.Push(root);
+
+        while (stack.Count > 0)
+        {
+            var dir = stack.Pop();
+            IEnumerable<string> subDirectories;
+            IEnumerable<string> files;
+            try
+            {
+                subDirectories = Directory.EnumerateDirectories(dir);
+                files = Directory.EnumerateFiles(dir, filePattern);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                continue;
+            }
+
+            foreach (var subDirectory in subDirectories)
+            {
+                if (!ExcludedDirectoryNames.Contains(Path.GetFileName(subDirectory)))
+                    stack.Push(subDirectory);
+            }
+
+            foreach (var file in files)
+                yield return file;
+        }
+    }
+}

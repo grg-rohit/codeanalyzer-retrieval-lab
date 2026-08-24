@@ -302,6 +302,7 @@ public partial class ResearchChatViewModel : ObservableObject
         FileRecall = result.FileRecall,
         SymbolRecall = result.SymbolRecall,
         Score = result.Score,
+        ExecutionLog = result.ExecutionLog,
     };
 
     // Setting Score here (when non-null) re-triggers AnswerViewModel's own
@@ -320,5 +321,6 @@ public partial class ResearchChatViewModel : ObservableObject
         FileRecall = saved.FileRecall,
         SymbolRecall = saved.SymbolRecall,
         Score = saved.Score,
+        ExecutionLog = saved.ExecutionLog,
     };
 }

@@ -161,6 +161,103 @@ whether it's given tools at all. A stronger tool-following model would be expect
 rounds before answering; this is exactly the kind of model-dependent variable the comparison is meant
 to expose, not hide behind a fixed baseline number.
 
+**Real bug found and fixed — zero-action hallucination**: a model can produce a confident,
+well-formatted answer on round 0 using only the auto-injected file *listing* (filenames, no content),
+guessing a file's purpose from its name without ever verifying anything. Confirmed on a real run
+(`qwen2.5-coder:14b`, question "which file/function determines the HLS segment duration during
+encoding and where is a failed ffmpeg conversion retried?"): the model claimed `commands.txt`
+"contains commands that may be used to retry a failed ffmpeg conversion" — the real file is two
+unrelated `docker compose` commands, and `touchedFiles` was empty, proving it was never opened.
+Fixed by refusing to accept a no-`ACTION` reply as final until at least one real action has run
+(bounded so a model that keeps refusing to act still gets an answer out of the final round rather
+than none at all).
+
+**Real bug found and fixed — shell-flag-formatted grep**: models also commonly format `grep` like a
+real shell command with a leading flag, e.g. `ACTION: grep -i "ffmpeg"` — the parser was treating
+`-i "ffmpeg"` as one literal pattern, so it searched for the flag text itself and never matched
+anything real. Re-running the same question after the zero-action fix (above) surfaced this
+immediately: five flagged greps in a row, all failing, only reaching `glob *.py` (found the right
+files) before running out of rounds. Fixed by stripping one leading flag-shaped token
+(`-i`, `--ignore-case`, etc.) before the pattern.
+
+**Known, still-open gap — trailing file-scope argument**: after both fixes above, a third real
+variant surfaced on a repeat run: `ACTION: grep "ffmpeg" **/*.py` — the model appending a glob-style
+scope *after* the quoted pattern, shell-style. The parser doesn't support scoping grep to a file
+pattern at all, so this still searches for the literal text `"ffmpeg" **/*.py` and fails. The
+zero-action fix still prevented hallucination here (the model fell back to a real `read` after the
+failed greps and gave an honest "couldn't find it" rather than guessing), so the core problem this
+round of fixes targeted stayed fixed — but retrieval quality for this specific question is still
+incomplete. Left as a known limitation rather than fixed immediately: each fix in this sequence
+surfaced a new model-formatting variant, and chasing every possible shell-like grep syntax a model
+might improvise is its own open-ended tail — a reasonable point to stop and document rather than
+keep patching reactively. Revisit if this specific variant (or others) recurs often enough in real
+use to be worth it.
+
+### Method D — Vector+Graph (Agentic hybrid)
+
+```text
+question → Tier 1: Graphify prune → localized vector score → candidate files + seed context
+         → Tier 2: bounded grep/read loop, restricted to candidates
+         → Tier 3 (only if the model escalates): same loop, repository-wide grep/glob
+         → answer
+```
+
+Implemented in `HybridRetrievalStrategy`. Combines Graph's macro-level pruning and Vector's
+localized scoring (Tier 1) with Direct's agentic exploration (Tier 2/3), rather than picking one
+approach — the goal is cheaper than Vector's full-repo embedding pass, more precise than Graph's
+broad traversal, and self-correcting where Tier 1 alone would miss an unimported "orphan" file.
+
+Tier 1 embeds and scores chunks from *only* the graph-pruned candidate files (never the whole
+repository) using a throwaway `InMemoryVectorIndex` built fresh per question — deliberately
+bypassing the pluggable `IVectorIndex` backend selection Method B uses, since none of the four
+backends support filtered/scoped search. Tier 2 gives the model `grep`/`glob` restricted to those
+candidates plus unrestricted `read`, using the same plain-text ACTION protocol as Method C. An
+explicit `ACTION: escalate <reason>` lifts the restriction (Tier 3) rather than the model silently
+being denied — every action, including escalation, is logged and shown in the UI as a "tool
+execution log," unique to this method (`GetExecutionLog()`, empty for every other method).
+
+**Real bug found and fixed via live testing**: models very commonly quote their own search terms
+(`ACTION: grep "architecture"`), and the ACTION parser was keeping the literal quote characters as
+part of the pattern — every quoted grep/glob silently matched nothing. Verified before/after on a
+real run against this repository (`qwen2.5-coder:14b`, question "Is there a README or docs file
+that explains how to run this project locally, and what does it say?"): before the fix, the loop
+escalated three times, `glob`-matched `README.md`'s filename twice, but never actually read its
+content before hitting the round limit, producing a wrong "no README exists" answer. After
+stripping one layer of wrapping quotes, the same question escalated once (a literal multi-word
+phrase genuinely isn't in the candidate files — a legitimate escalation), found `README.md` via a
+repository-wide glob, read both it and `docs/README.md`, and gave a grounded (still negative, but
+now actually checked) answer. This was the same parsing pattern in `GrepGlobReadRetrievalStrategy`
+(Method C), so the fix was applied there too.
+
+**Verified real result on the architecture question** (same repository, same model): Tier 1 pruned
+to 3 candidate files, one unquoted `grep "architecture"` hit inside `docs/architecture.md` on the
+first attempt, one `read` — no escalation needed — and produced an answer citing the Conversion/
+Serving pipeline split, FFmpeg, FastAPI, and the shared-folder communication pattern, comparable in
+substance to Method A/B's answers on the same question but reaching it through targeted tool calls
+rather than either a full graph traversal or a full-repository embedding pass.
+
+**Real bug found and fixed — giving up immediately after escalating**: a model could escalate to
+repository-wide search and then, on its very next reply, answer with no further lookup at all.
+Confirmed on a real run: a vague follow-up question ("explain me how it works now") caused Tier 1
+to seed a single, unhelpful candidate (`docs/encoding-quality.md`); one restricted `grep` against it
+failed; the model escalated — then immediately replied "I am sorry, I am unable to provide any
+information," having never actually searched the now-unlocked repository. Escalation exists
+specifically to recover from a poor Tier 1 seed, so a model bailing without using it defeats the
+entire point of Tier 3. Fixed by tracking whether at least one real action has run since escalating
+and refusing to accept a no-`ACTION` reply as final until it has (same bounded-retry shape as Method
+C's zero-action fix, above, just scoped to "since the last escalation" instead of "at all").
+
+Paired with a second, smaller change: the system prompt originally gave only one escalate trigger
+("grep/glob against the candidates comes up empty"). It now names a second: noticing a reference
+inside a candidate file — a function/class/import call — that isn't defined in any candidate file
+seen so far. **Verified together, same question, same seed**: the model read
+`docs/encoding-quality.md`, recognized it names `app/ffmpeg_service.py` as holding the real
+settings, escalated with that reason explicitly stated, then actually searched
+(`glob app/ffmpeg_service.py` → `read`) and answered with the real `FULL_LADDER` bitrate table and
+`SEGMENT_DURATION` value from the actual file — instead of the earlier flat refusal. Slower
+(~264s vs ~2.5s for the original failing run), since correcting a model that wants to stop costs
+extra round-trips — a real, worthwhile trade for no longer being wrong.
+
 ## Evaluation metrics
 
 - **Retrieval — file precision/recall**: exact (case-insensitive, substring) match between retrieved

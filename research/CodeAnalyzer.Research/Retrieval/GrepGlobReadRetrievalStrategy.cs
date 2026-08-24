@@ -91,6 +91,27 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
             var action = ParseAction(reply);
             if (action is null)
             {
+                // Real bug found via live testing: a model can produce a
+                // confident, well-formatted answer on round 0 using only the
+                // auto-injected file *listing* (names, no content) — e.g.
+                // guessing what a file does from its name alone — without
+                // ever verifying anything with a real grep/glob/read.
+                // (Confirmed with a real example: a model claimed
+                // "commands.txt contains commands to retry a failed ffmpeg
+                // conversion" purely from the filename; the real file was
+                // two unrelated docker compose commands.) Refuse to treat a
+                // no-ACTION reply as final until at least one real action
+                // has actually run — but only up to the second-to-last
+                // round, so a model that keeps refusing to act still gets a
+                // real answer out of the final round instead of none at all.
+                if (touchedFiles.Count == 0 && round < MaxRounds - 1)
+                {
+                    const string correction = "You haven't used a real ACTION yet. Your answer must be grounded in file content you actually looked at, not guessed from filenames. Issue exactly one ACTION line (grep/glob/read) before answering.";
+                    transcript.Append($"[system] {correction}\n\n");
+                    messages.Add(new ChatMessage { Role = "user", Content = correction });
+                    continue;
+                }
+
                 // No ACTION line — the model considers itself done exploring;
                 // its own reply text becomes part of the gathered context.
                 transcript.Append(reply).Append('\n');
@@ -144,12 +165,44 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
                 continue;
 
             var verb = rest[..spaceIndex].Trim().ToLowerInvariant();
-            var args = rest[(spaceIndex + 1)..].Trim();
+            var args = StripWrappingQuotes(rest[(spaceIndex + 1)..].Trim());
             if (verb is "grep" or "glob" or "read" && args.Length > 0)
                 return (rest, verb, args);
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Models very commonly quote their own search terms (e.g. `ACTION: grep "architecture"`,
+    /// matching normal shell/grep conventions) — confirmed via a real run of HybridRetrievalStrategy's
+    /// identical ACTION-parsing pattern, where every quoted grep/glob silently matched nothing
+    /// because the literal quote characters were part of the pattern. Strip one layer of symmetric
+    /// wrapping quotes before using the argument.
+    /// </summary>
+    private static string StripWrappingQuotes(string args) =>
+        args.Length >= 2 && ((args[0] == '"' && args[^1] == '"') || (args[0] == '\'' && args[^1] == '\''))
+            ? args[1..^1]
+            : args;
+
+    /// <summary>
+    /// Models also commonly format grep like a real shell command, with a leading flag
+    /// (e.g. `ACTION: grep -i "ffmpeg"`) — confirmed via a real run where "-i \"ffmpeg\""
+    /// was searched for literally, five times in a row, all failing, since grep/glob here
+    /// are already case-insensitive substring search and have no flags to honor. Strips one
+    /// leading flag-shaped token ("-i", "--ignore-case", etc.) before the pattern, then
+    /// re-applies quote-stripping to whatever's left.
+    /// </summary>
+    private static string CleanSearchPattern(string args)
+    {
+        var spaceIndex = args.IndexOf(' ');
+        if (spaceIndex > 0)
+        {
+            var firstToken = args[..spaceIndex];
+            if (firstToken.Length is >= 2 and <= 15 && firstToken[0] == '-' && firstToken[1..].All(c => char.IsLetter(c) || c == '-'))
+                args = args[(spaceIndex + 1)..].TrimStart();
+        }
+        return StripWrappingQuotes(args);
     }
 
     private string ExecuteAction((string Raw, string Verb, string Args) action, SortedSet<string> touchedFiles)
@@ -158,8 +211,8 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         {
             return action.Verb switch
             {
-                "grep" => Grep(action.Args, touchedFiles),
-                "glob" => Glob(action.Args, touchedFiles),
+                "grep" => Grep(CleanSearchPattern(action.Args), touchedFiles),
+                "glob" => Glob(CleanSearchPattern(action.Args), touchedFiles),
                 "read" => Read(action.Args, touchedFiles),
                 _ => "Unknown action.",
             };
@@ -245,7 +298,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         if (parts.Length < 3 || !int.TryParse(parts[^2], out var start) || !int.TryParse(parts[^1], out var end))
             return "Usage: read <path> <start> <end>";
 
-        var relativePath = string.Join(' ', parts[..^2]);
+        var relativePath = StripWrappingQuotes(string.Join(' ', parts[..^2]));
         var fullPath = ResolveSafePath(relativePath);
         if (fullPath is null)
             return $"Refused: \"{relativePath}\" is outside the repository.";
