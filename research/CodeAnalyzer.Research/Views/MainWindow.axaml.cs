@@ -6,6 +6,11 @@ namespace CodeAnalyzer.Research.Views;
 
 public partial class MainWindow : Window
 {
+    private bool _isGraphPaneVisible = true;
+    private GridLength _lastGraphColumnWidth = new(1.1, GridUnitType.Star);
+    private GridLength _lastGraphSplitterColumnWidth = new(5);
+    private GridLength _lastChatColumnWidthBeforeGraphHidden = new(2, GridUnitType.Star);
+
     public MainWindow()
     {
         InitializeComponent();
@@ -16,5 +21,52 @@ public partial class MainWindow : Window
         // against, never the null-returning design-time stub.
         var filePicker = new AvaloniaFilePickerService(() => this);
         DataContext = new MainWindowViewModel(filePicker);
+    }
+
+    /// <summary>
+    /// Ported from the product app's own OnToggleGraphPane (same column-
+    /// manipulation approach — ColumnDefinition elements don't participate
+    /// in Avalonia's XAML name scope, so the Grid itself needs x:Name and
+    /// columns are addressed by index): hides the graph pane entirely and
+    /// lets chat expand to fill the freed space, or restores both to
+    /// whatever they were sized to before, including anything the user
+    /// dragged via a splitter.
+    /// </summary>
+    private void OnToggleGraphPane(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        var graphColumn = RootGrid.ColumnDefinitions[2];
+        var graphSplitterColumn = RootGrid.ColumnDefinitions[3];
+        var chatColumn = RootGrid.ColumnDefinitions[4];
+
+        if (_isGraphPaneVisible)
+        {
+            _lastGraphColumnWidth = graphColumn.Width;
+            _lastGraphSplitterColumnWidth = graphSplitterColumn.Width;
+            _lastChatColumnWidthBeforeGraphHidden = chatColumn.Width;
+
+            graphColumn.MinWidth = 0;
+            graphColumn.Width = new GridLength(0);
+            graphSplitterColumn.Width = new GridLength(0);
+            chatColumn.MinWidth = 0;
+            chatColumn.Width = new GridLength(1, GridUnitType.Star);
+
+            GraphSplitter.IsVisible = false;
+            ToggleGraphButton.Content = "⛶ Show Graph";
+            ToolTip.SetTip(ToggleGraphButton, "Show the graph pane again");
+        }
+        else
+        {
+            graphColumn.Width = _lastGraphColumnWidth;
+            graphColumn.MinWidth = 200;
+            graphSplitterColumn.Width = _lastGraphSplitterColumnWidth;
+            chatColumn.Width = _lastChatColumnWidthBeforeGraphHidden;
+            chatColumn.MinWidth = 560;
+
+            GraphSplitter.IsVisible = true;
+            ToggleGraphButton.Content = "⛶ Hide Graph";
+            ToolTip.SetTip(ToggleGraphButton, "Hide the graph pane and expand chat");
+        }
+
+        _isGraphPaneVisible = !_isGraphPaneVisible;
     }
 }

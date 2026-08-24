@@ -4,12 +4,13 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels"
         xmlns:persistence="clr-namespace:CodeAnalyzer.Research.Persistence"
-        mc:Ignorable="d" d:DesignWidth="1300" d:DesignHeight="800"
+        xmlns:webview="clr-namespace:Avalonia.Controls;assembly=Avalonia.Controls.WebView"
+        mc:Ignorable="d" d:DesignWidth="1800" d:DesignHeight="850"
         x:Class="CodeAnalyzer.Research.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
-        Title="CodeAnalyzer Research - Graph RAG vs Vector RAG"
-        Width="1300" Height="800"
-        MinWidth="1000" MinHeight="640">
+        Title="CodeAnalyzer Research - Graph vs Vector vs Direct"
+        Width="1900" Height="850"
+        MinWidth="1300" MinHeight="640">
 
     <Window.Resources>
         <SolidColorBrush x:Key="AppBackground" Color="#0F1117" />
@@ -21,7 +22,7 @@
 
         <!-- One card template, reused for both the Graph and Vector side of each turn. -->
         <DataTemplate x:Key="AnswerCardTemplate" x:DataType="vm:AnswerViewModel">
-            <Border Background="{StaticResource CardBackground}" CornerRadius="10" Padding="12">
+            <Border Background="{StaticResource CardBackground}" CornerRadius="10" Padding="12" Margin="4">
                 <StackPanel Spacing="6">
                     <TextBlock Text="{Binding MethodLabel}" FontWeight="SemiBold" FontSize="13" />
                     <TextBlock Text="{Binding MetricsDisplay}" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
@@ -90,7 +91,14 @@
         </Style>
     </Window.Styles>
 
-    <Grid Background="{StaticResource AppBackground}" ColumnDefinitions="360,*">
+    <Grid x:Name="RootGrid" Background="{StaticResource AppBackground}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="360" />
+            <ColumnDefinition Width="5" />
+            <ColumnDefinition Width="1.1*" MinWidth="200" />
+            <ColumnDefinition Width="5" />
+            <ColumnDefinition Width="2*" MinWidth="560" />
+        </Grid.ColumnDefinitions>
 
         <!-- ── Setup (left) ── -->
         <Border Grid.Column="0" Background="{StaticResource PanelBackground}" Padding="20,18">
@@ -111,16 +119,52 @@
                     <RadioButton Content="Gemini" GroupName="AnswerProvider" IsChecked="{Binding IsGeminiAnswerSelected}" />
                     <RadioButton Content="OpenRouter" GroupName="AnswerProvider" IsChecked="{Binding IsOpenRouterAnswerSelected}" />
                     <RadioButton Content="xAI" GroupName="AnswerProvider" IsChecked="{Binding IsXaiAnswerSelected}" />
-                    <TextBox Text="{Binding AnswerModel}" PlaceholderText="model name" Margin="0,6,0,0" />
+                    <ComboBox Text="{Binding AnswerModel}" IsEditable="True" ItemsSource="{Binding AnswerModelOptions}"
+                              IsVisible="{Binding IsOllamaAnswerSelected}" HorizontalAlignment="Stretch" Margin="0,6,0,0">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:OllamaModelOption">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <TextBlock Text="✓" Foreground="#4CD964" FontWeight="Bold" Width="12"
+                                               IsVisible="{Binding IsInstalled}" />
+                                    <TextBlock Text="{Binding Name}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+                    <TextBox Text="{Binding AnswerModel}" PlaceholderText="model name"
+                             IsVisible="{Binding !IsOllamaAnswerSelected}" Margin="0,6,0,0" />
                     <TextBox Text="{Binding AnswerApiKey}" PlaceholderText="API key" PasswordChar="•"
                              IsVisible="{Binding !IsOllamaAnswerSelected}" Margin="0,6,0,0" />
                     <Button Content="Test Connection" Command="{Binding TestAnswerConnectionCommand}"
                             IsEnabled="{Binding !IsTestingAnswerConnection}" Classes="ghost"
                             IsVisible="{Binding !IsOllamaAnswerSelected}" HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <Button Content="Stop Model" Command="{Binding StopAnswerModelCommand}" Classes="ghost"
+                            IsVisible="{Binding IsOllamaAnswerSelected}" HorizontalAlignment="Stretch" Margin="0,4,0,0" />
                     <TextBlock Text="{Binding AnswerConnectionStatus}" TextWrapping="Wrap" FontSize="11" Opacity="0.7" />
+
+                    <StackPanel Spacing="6" IsVisible="{Binding IsOllamaAnswerSelected}" Margin="0,4,0,0">
+                        <StackPanel.IsVisible>
+                            <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                <Binding Path="IsOllamaAnswerSelected" />
+                                <Binding Path="IsAnswerModelInstalled" Converter="{x:Static BoolConverters.Not}" />
+                            </MultiBinding>
+                        </StackPanel.IsVisible>
+                        <Button Content="Install Model" Command="{Binding InstallAnswerModelCommand}" Classes="primary"
+                                HorizontalAlignment="Stretch" />
+                        <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsInstallingAnswerModel}" ColumnSpacing="6">
+                            <ProgressBar Grid.Column="0" Minimum="0" Maximum="100" Value="{Binding InstallProgressPercent}"
+                                         IsIndeterminate="{Binding IsInstallProgressIndeterminate}" Height="6" VerticalAlignment="Center" />
+                            <Button Grid.Column="1" Content="Cancel" Command="{Binding CancelInstallCommand}" Classes="ghost" Padding="8,4" FontSize="11" />
+                        </Grid>
+                        <TextBlock Text="{Binding InstallProgressText}" IsVisible="{Binding IsInstallingAnswerModel}"
+                                   TextWrapping="Wrap" FontSize="11" Opacity="0.7" />
+                    </StackPanel>
 
                     <TextBlock Text="Embedding model (Vector RAG only)" Classes="sectionTitle" />
                     <TextBox Text="{Binding EmbeddingModel}" />
+                    <Button Content="Stop Model" Command="{Binding StopEmbeddingModelCommand}" Classes="ghost"
+                            HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <TextBlock Text="{Binding StopModelStatus}" TextWrapping="Wrap" FontSize="11" Opacity="0.7" />
 
                     <TextBlock Text="Vector backend" Classes="sectionTitle" />
                     <RadioButton Content="In-memory (exact, no extra dependency)" GroupName="VectorBackend"
@@ -137,6 +181,10 @@
                     <TextBlock Text="{Binding IndexStatusText}" TextWrapping="Wrap" FontSize="12" FontWeight="SemiBold" Margin="0,10,0,0" />
                     <Button Content="Index Repository" Command="{Binding IndexRepositoryCommand}" Classes="primary"
                             HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <Button Content="Rebuild Index" Command="{Binding RebuildIndexCommand}" Classes="ghost"
+                            HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <TextBlock Text="Index Repository reuses an existing graph/vector cache when present. Rebuild Index forces a fresh one (needed after real code changes — there's no automatic staleness detection)."
+                               TextWrapping="Wrap" FontSize="10" Opacity="0.5" />
                     <TextBox Text="{Binding ProgressLog}"
                              IsVisible="{Binding IsIndexing}"
                              IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
@@ -153,12 +201,27 @@
             </ScrollViewer>
         </Border>
 
-        <!-- ── Chat (right) ── -->
-        <Grid Grid.Column="1" RowDefinitions="Auto,Auto,140,*,Auto" Margin="20,18" x:DataType="vm:MainWindowViewModel">
+        <GridSplitter Grid.Column="1" Background="Transparent" ResizeDirection="Columns" />
 
-            <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,14">
+        <!-- ── Graph (middle) — embedded via the same WebView package/pattern as the product app ── -->
+        <Grid Grid.Column="2">
+            <TextBlock Text="No graph yet — index a repository first."
+                       IsVisible="{Binding !IsGraphVisible}"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       TextAlignment="Center" MaxWidth="220" Opacity="0.5" TextWrapping="Wrap" />
+            <webview:NativeWebView Source="{Binding GraphSource}" IsVisible="{Binding IsGraphVisible}" />
+        </Grid>
+
+        <GridSplitter x:Name="GraphSplitter" Grid.Column="3" Background="Transparent" ResizeDirection="Columns" />
+
+        <!-- ── Chat (right) ── -->
+        <Grid Grid.Column="4" RowDefinitions="Auto,Auto,140,*,Auto" Margin="20,18" x:DataType="vm:MainWindowViewModel">
+
+            <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="0,0,0,14">
                 <TextBlock Grid.Column="0" Text="Chat" FontWeight="SemiBold" FontSize="18" VerticalAlignment="Center" />
-                <ToggleButton Grid.Column="1" Content="Stats" IsChecked="{Binding Chat.IsStatsVisible}" Classes="ghost" />
+                <Button Grid.Column="1" x:Name="ToggleGraphButton" Content="⛶ Hide Graph" Classes="ghost"
+                        FontSize="12" Padding="8,6" Margin="0,0,6,0" Click="OnToggleGraphPane" />
+                <ToggleButton Grid.Column="2" Content="Stats" IsChecked="{Binding Chat.IsStatsVisible}" Classes="ghost" />
             </Grid>
 
             <Button Grid.Row="1" Content="＋  New Chat" Command="{Binding Chat.NewChatCommand}"
@@ -183,9 +246,13 @@
                 </Grid>
             </StackPanel>
 
-            <!-- Turn transcript, or the real Stats panel, toggled — never both. -->
+            <!-- Turn transcript, or the real Stats panel, toggled — never both. Viewing a
+                 session's saved history never requires IsIndexed — only sending a NEW
+                 message does (gated separately by CanSend) — a real bug where old
+                 conversations stayed invisible behind an "indexing" check even though
+                 they'd already loaded correctly underneath. -->
             <Grid Grid.Row="3">
-                <StackPanel IsVisible="{Binding !Chat.IsIndexed}"
+                <StackPanel IsVisible="{Binding Chat.SelectedSession, Converter={x:Static ObjectConverters.IsNull}}"
                             VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="6" MaxWidth="280">
                     <TextBlock Text="💬" FontSize="26" HorizontalAlignment="Center" Opacity="0.6" />
                     <TextBlock Text="Select a repository and click Index Repository, then ask a question."
@@ -193,10 +260,10 @@
                 </StackPanel>
 
                 <!-- Turns -->
-                <ScrollViewer IsVisible="{Binding Chat.IsIndexed}">
+                <ScrollViewer>
                     <ScrollViewer.IsVisible>
                         <MultiBinding Converter="{x:Static BoolConverters.And}">
-                            <Binding Path="Chat.IsIndexed" />
+                            <Binding Path="Chat.SelectedSession" Converter="{x:Static ObjectConverters.IsNotNull}" />
                             <Binding Path="Chat.IsStatsVisible" Converter="{x:Static BoolConverters.Not}" />
                         </MultiBinding>
                     </ScrollViewer.IsVisible>
@@ -206,12 +273,19 @@
                                 <Border Background="#181B22" CornerRadius="12" Padding="12" Margin="0,0,0,12">
                                     <StackPanel Spacing="8">
                                         <TextBlock Text="{Binding Question}" FontWeight="Bold" FontSize="14" TextWrapping="Wrap" />
-                                        <Grid ColumnDefinitions="*,*">
-                                            <ContentControl Grid.Column="0" Content="{Binding Graph}"
-                                                            ContentTemplate="{StaticResource AnswerCardTemplate}" Margin="0,0,6,0" />
-                                            <ContentControl Grid.Column="1" Content="{Binding Vector}"
-                                                            ContentTemplate="{StaticResource AnswerCardTemplate}" Margin="6,0,0,0" />
-                                        </Grid>
+
+                                        <StackPanel IsVisible="{Binding IsLoading}" Orientation="Horizontal" Spacing="10" Margin="2,4">
+                                            <ProgressBar IsIndeterminate="True" Width="80" Height="4" VerticalAlignment="Center" />
+                                            <TextBlock Text="Generating…" FontSize="12" Opacity="0.6" VerticalAlignment="Center" />
+                                        </StackPanel>
+
+                                        <ItemsControl IsVisible="{Binding !IsLoading}" ItemsSource="{Binding Answers}" ItemTemplate="{StaticResource AnswerCardTemplate}">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <UniformGrid Rows="1" />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                        </ItemsControl>
                                     </StackPanel>
                                 </Border>
                             </DataTemplate>
@@ -219,11 +293,11 @@
                     </ItemsControl>
                 </ScrollViewer>
 
-                <!-- Stats panel -->
+                <!-- Stats panel — same reasoning as Turns above: viewing a past session's real aggregate numbers shouldn't require re-indexing either. -->
                 <ScrollViewer>
                     <ScrollViewer.IsVisible>
                         <MultiBinding Converter="{x:Static BoolConverters.And}">
-                            <Binding Path="Chat.IsIndexed" />
+                            <Binding Path="Chat.SelectedSession" Converter="{x:Static ObjectConverters.IsNotNull}" />
                             <Binding Path="Chat.IsStatsVisible" />
                         </MultiBinding>
                     </ScrollViewer.IsVisible>
@@ -279,7 +353,11 @@
 
             <!-- Composer -->
             <StackPanel Grid.Row="4" Spacing="6">
-                <TextBlock Text="{Binding Chat.StatusText}" TextWrapping="Wrap" FontSize="12" Foreground="#FFB4B4" />
+                <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding Chat.StatusText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                    <TextBlock Grid.Column="0" Text="{Binding Chat.StatusText}" TextWrapping="Wrap" FontSize="12" Foreground="#FFB4B4" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" Content="✕" Command="{Binding Chat.DismissStatusCommand}" Classes="icon"
+                            FontSize="12" Opacity="0.7" Margin="8,0,0,0" />
+                </Grid>
                 <Border CornerRadius="16" Background="#1A1E26" Padding="12,10">
                     <Grid ColumnDefinitions="*,Auto">
                         <TextBox Grid.Column="0" Text="{Binding Chat.NewMessageText}"

@@ -112,7 +112,7 @@ public class OpenAiCompatibleProvider(
 
         using var response = await httpClient.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await HttpErrorDetail.EnsureSuccessOrThrowWithDetailAsync(response, $"{providerDisplayName} /chat/completions", cancellationToken);
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         using var reader = new System.IO.StreamReader(stream);

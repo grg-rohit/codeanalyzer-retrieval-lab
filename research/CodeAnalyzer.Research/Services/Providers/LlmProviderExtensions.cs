@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,12 +15,15 @@ namespace CodeAnalyzer.Research.Services.Providers;
 /// </summary>
 public static class LlmProviderExtensions
 {
+    public static Task<string> GenerateAsync(
+        this ILLMProvider provider, string model, string prompt, CancellationToken cancellationToken = default) =>
+        provider.GenerateAsync(model, new[] { new ChatMessage { Role = "user", Content = prompt } }, cancellationToken);
+
+    /// <summary>Multi-turn overload — needed by GrepGlobReadRetrievalStrategy's ReAct loop, which must preserve conversation history across rounds.</summary>
     public static async Task<string> GenerateAsync(
-        this ILLMProvider provider, string model, string prompt, CancellationToken cancellationToken = default)
+        this ILLMProvider provider, string model, IReadOnlyList<ChatMessage> messages, CancellationToken cancellationToken = default)
     {
         var builder = new StringBuilder();
-        var messages = new[] { new ChatMessage { Role = "user", Content = prompt } };
-
         await foreach (var chunk in provider.StreamChatAsync(model, messages, cancellationToken))
             builder.Append(chunk);
 

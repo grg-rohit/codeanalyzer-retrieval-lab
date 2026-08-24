@@ -23,8 +23,16 @@ public sealed partial class GraphRetrievalStrategy : IRetrievalStrategy
 
     public async Task IndexRepositoryAsync(string repositoryPath, CancellationToken cancellationToken = default)
     {
-        await _graphify.BuildGraphAsync(repositoryPath, cancellationToken);
-        _graphJsonPath = Path.Combine(repositoryPath, "graphify-out", "graph.json");
+        var graphJsonPath = Path.Combine(repositoryPath, "graphify-out", "graph.json");
+
+        // Reuse an existing graph.json across app restarts instead of
+        // unconditionally re-running extract+cluster-only every time —
+        // "Rebuild Index" (MainWindowViewModel) deletes graphify-out/
+        // first when a genuinely fresh extraction is wanted.
+        if (!File.Exists(graphJsonPath))
+            await _graphify.BuildGraphAsync(repositoryPath, cancellationToken);
+
+        _graphJsonPath = graphJsonPath;
         GraphStats = TryReadGraphStats(_graphJsonPath);
     }
 

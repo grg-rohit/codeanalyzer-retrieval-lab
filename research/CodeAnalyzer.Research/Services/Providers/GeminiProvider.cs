@@ -94,7 +94,7 @@ public sealed class GeminiProvider(HttpClient httpClient, string apiKey) : ILLMP
 
         using var response = await httpClient.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await HttpErrorDetail.EnsureSuccessOrThrowWithDetailAsync(response, "Gemini :streamGenerateContent", cancellationToken);
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         using var reader = new System.IO.StreamReader(stream);

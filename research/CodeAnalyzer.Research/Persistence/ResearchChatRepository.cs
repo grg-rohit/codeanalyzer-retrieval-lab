@@ -7,15 +7,16 @@ using Microsoft.Data.Sqlite;
 
 namespace CodeAnalyzer.Research.Persistence;
 
-public sealed record ChatSessionSummary(string Id, string Name, DateTimeOffset CreatedAt);
+public sealed record ChatSessionSummary(string Id, string Name, string Repository, DateTimeOffset CreatedAt);
 
 public sealed record SavedAnswer(
     string Method, IReadOnlyList<string> Sources, int ContextTokens, long LatencyMs, string Answer,
     double FilePrecision, double FileRecall, double SymbolRecall, string? VectorBackend, int? Score);
 
-public sealed record SavedTurn(string QuestionId, string Question, SavedAnswer Graph, SavedAnswer Vector);
+/// <summary>Answers in strategy-run order (Graph, Vector, Direct, ...) — however many methods ran for this turn, not a fixed count.</summary>
+public sealed record SavedTurn(string QuestionId, string Question, IReadOnlyList<SavedAnswer> Answers);
 
-/// <summary>Real, computed-from-research.db comparison numbers for one method ("Graph" or "Vector") — powers the Stats panel, never hardcoded/placeholder text.</summary>
+/// <summary>Real, computed-from-research.db comparison numbers for one method ("Graph"/"Vector"/"Direct"/...) — powers the Stats panel, never hardcoded/placeholder text.</summary>
 public sealed record AggregateMethodStats(
     string Method, int TurnCount, double AvgLatencyMs, double AvgContextTokens,
     double AvgFilePrecision, double AvgFileRecall, double AvgSymbolRecall, double? AvgScore);
@@ -26,10 +27,13 @@ public sealed record AggregateMethodStats(
 /// tables the original design's batch "experiment" concept used — here, a
 /// chat session IS a research_experiments row, and every question in it
 /// (whether typed by hand or auto-sent from a loaded benchmark file) is one
-/// research_questions row with two retrieval_results/llm_answers rows
-/// (Graph, Vector) attached. Every turn is persisted immediately when its
-/// answers finish, matching the product app's own "each message saves as
-/// it happens" behavior — scores can be attached afterward via UpdateScore.
+/// research_questions row with one retrieval_results/llm_answers row per
+/// retrieval method that ran (originally always exactly Graph + Vector;
+/// generalized to an arbitrary list once "Direct" was added, so a future
+/// fourth method needs no further schema or repository changes). Every
+/// turn is persisted immediately when its answers finish, matching the
+/// product app's own "each message saves as it happens" behavior — scores
+/// can be attached afterward via UpdateScore.
 /// </summary>
 public sealed class ResearchChatRepository
 {
@@ -51,16 +55,41 @@ public sealed class ResearchChatRepository
         using var connection = ResearchDatabase.Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT id, name, created_at FROM research_experiments
+            SELECT id, name, repository, created_at FROM research_experiments
             WHERE repository = $repository
             ORDER BY created_at DESC;
             """;
         command.Parameters.AddWithValue("$repository", repositoryPath);
+        return ReadSessions(command);
+    }
 
+    /// <summary>
+    /// Every session across every repository ever indexed here, most
+    /// recent first — lets the session list work like a normal chat app's
+    /// conversation list (click any past conversation and it opens,
+    /// including one from a repository you haven't selected this run)
+    /// instead of only showing sessions for whichever repo happens to be
+    /// currently selected. Capped at 200 — plenty for real usage, cheap
+    /// enough to not need a paging story.
+    /// </summary>
+    public List<ChatSessionSummary> GetAllSessions()
+    {
+        using var connection = ResearchDatabase.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, name, repository, created_at FROM research_experiments
+            ORDER BY created_at DESC
+            LIMIT 200;
+            """;
+        return ReadSessions(command);
+    }
+
+    private static List<ChatSessionSummary> ReadSessions(SqliteCommand command)
+    {
         var results = new List<ChatSessionSummary>();
         using var reader = command.ExecuteReader();
         while (reader.Read())
-            results.Add(new ChatSessionSummary(reader.GetString(0), reader.GetString(1), DateTimeOffset.Parse(reader.GetString(2))));
+            results.Add(new ChatSessionSummary(reader.GetString(0), reader.GetString(1), reader.GetString(2), DateTimeOffset.Parse(reader.GetString(3))));
         return results;
     }
 
@@ -83,8 +112,8 @@ public sealed class ResearchChatRepository
         command.ExecuteNonQuery();
     }
 
-    /// <summary>Persists one chat turn (a question plus its Graph and Vector answers) immediately. Returns the new question's id, used later for UpdateScore.</summary>
-    public string AddTurn(string sessionId, string question, string? expectedContextJson, ExperimentResult graph, ExperimentResult vector)
+    /// <summary>Persists one chat turn (a question plus one answer per retrieval method that ran) immediately. Returns the new question's id, used later for UpdateScore.</summary>
+    public string AddTurn(string sessionId, string question, string? expectedContextJson, IReadOnlyList<ExperimentResult> results)
     {
         using var connection = ResearchDatabase.Open();
         using var transaction = connection.BeginTransaction();
@@ -104,8 +133,8 @@ public sealed class ResearchChatRepository
             command.ExecuteNonQuery();
         }
 
-        InsertAnswer(connection, transaction, questionId, graph);
-        InsertAnswer(connection, transaction, questionId, vector);
+        foreach (var result in results)
+            InsertAnswer(connection, transaction, questionId, result);
 
         transaction.Commit();
         return questionId;
@@ -122,11 +151,12 @@ public sealed class ResearchChatRepository
             JOIN retrieval_results r ON r.question_id = q.id
             JOIN llm_answers a ON a.question_id = q.id AND a.method = r.method
             WHERE q.experiment_id = $sessionId
-            ORDER BY q.created_at ASC, q.id ASC;
+            ORDER BY q.created_at ASC, q.id ASC, r.rowid ASC;
             """;
         command.Parameters.AddWithValue("$sessionId", sessionId);
 
-        var byQuestion = new Dictionary<string, (string Question, SavedAnswer? Graph, SavedAnswer? Vector)>();
+        var answersByQuestion = new Dictionary<string, List<SavedAnswer>>();
+        var questionText = new Dictionary<string, string>();
         var order = new List<string>();
 
         using var reader = command.ExecuteReader();
@@ -138,23 +168,17 @@ public sealed class ResearchChatRepository
             var answer = ParseAnswer(method, reader.GetString(3), reader.GetInt32(4), reader.GetInt64(5),
                 reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetInt32(7));
 
-            if (!byQuestion.TryGetValue(questionId, out var entry))
+            if (!answersByQuestion.TryGetValue(questionId, out var answers))
             {
-                entry = (question, null, null);
+                answers = [];
+                answersByQuestion[questionId] = answers;
+                questionText[questionId] = question;
                 order.Add(questionId);
             }
-
-            byQuestion[questionId] = method == "Graph" ? (entry.Question, answer, entry.Vector) : (entry.Question, entry.Graph, answer);
+            answers.Add(answer);
         }
 
-        var turns = new List<SavedTurn>();
-        foreach (var questionId in order)
-        {
-            var (question, graph, vector) = byQuestion[questionId];
-            if (graph is not null && vector is not null)
-                turns.Add(new SavedTurn(questionId, question, graph, vector));
-        }
-        return turns;
+        return order.Select(id => new SavedTurn(id, questionText[id], answersByQuestion[id])).ToList();
     }
 
     private static SavedAnswer ParseAnswer(

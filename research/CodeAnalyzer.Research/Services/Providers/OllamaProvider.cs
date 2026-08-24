@@ -88,7 +88,7 @@ public sealed class OllamaProvider(HttpClient httpClient, string baseUrl = "http
 
         using var response = await httpClient.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        await HttpErrorDetail.EnsureSuccessOrThrowWithDetailAsync(response, "Ollama /api/chat", cancellationToken);
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         using var reader = new System.IO.StreamReader(stream);
