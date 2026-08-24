@@ -28,7 +28,7 @@ public sealed class ExperimentRunner(
     public async Task<IndexingStats> IndexAsync(
         string repositoryPath, IProgress<string>? progress = null, CancellationToken cancellationToken = default)
     {
-        long graphMs = 0, vectorMs = 0, hybridMs = 0;
+        long graphMs = 0, vectorMs = 0, hybridMs = 0, graphSymbolMs = 0;
 
         foreach (var strategy in strategies)
         {
@@ -44,10 +44,13 @@ public sealed class ExperimentRunner(
                 vectorMs = stopwatch.ElapsedMilliseconds;
             else if (strategy is HybridRetrievalStrategy)
                 hybridMs = stopwatch.ElapsedMilliseconds;
+            else if (strategy is GraphSymbolVectorRetrievalStrategy)
+                graphSymbolMs = stopwatch.ElapsedMilliseconds;
         }
 
         var graph = strategies.OfType<GraphRetrievalStrategy>().FirstOrDefault();
         var vector = strategies.OfType<VectorRetrievalStrategy>().FirstOrDefault();
+        var graphSymbolVector = strategies.OfType<GraphSymbolVectorRetrievalStrategy>().FirstOrDefault();
 
         return new IndexingStats(
             GraphNodes: graph?.GraphStats?.Nodes,
@@ -57,7 +60,9 @@ public sealed class ExperimentRunner(
             VectorChunks: vector?.ChunkCount ?? 0,
             VectorBackend: vector?.VectorBackendName ?? "none",
             VectorIndexingMs: vectorMs,
-            HybridIndexingMs: hybridMs);
+            HybridIndexingMs: hybridMs,
+            GraphSymbolChunks: graphSymbolVector?.ChunkCount ?? 0,
+            GraphSymbolIndexingMs: graphSymbolMs);
     }
 
     /// <summary>One question through every strategy — the unit both a typed chat message and one benchmark-file question run through.</summary>

@@ -13,4 +13,6 @@ public sealed record IndexingStats(
     int VectorChunks,
     string VectorBackend,
     long VectorIndexingMs,
-    long HybridIndexingMs);
+    long HybridIndexingMs,
+    int GraphSymbolChunks,
+    long GraphSymbolIndexingMs);

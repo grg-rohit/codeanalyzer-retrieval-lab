@@ -161,6 +161,14 @@ only the list passed into it:
   agentic exploration, rather than any one of them alone. See its own
   subsection below for the diagram, the Tier 3 implementation, and the
   real bug found while verifying it.
+- **`GraphSymbolVectorRetrievalStrategy`** ("Vector (graph-symbol)") — same
+  embed-then-search shape as `VectorRetrievalStrategy`, but chunks come
+  from `GraphSymbolChunker` reading Graphify's own `graph.json` symbol
+  nodes (real function/class boundaries) instead of `CodeChunker`'s
+  arbitrary 40-line windows — see research-methodology.md's "Method E" for
+  the full design, the real `_callable`-filtering bug found and fixed, and
+  a verified real result (68 clean function chunks vs. 10,261 line chunks
+  for the same repository, ~150x fewer embed calls).
 
 Adding a method generalized the turn/persistence plumbing that used to
 hardcode exactly two named answers (Graph, Vector) into a list — see
@@ -291,6 +299,47 @@ simply "loop while `allowedFiles` is non-null," Tier 3 is "loop after it becomes
   ("you escalated but haven't actually searched yet") instead of accepted as final — bounded to
   `round < MaxToolRounds - 1` so a model that keeps refusing still gets a real answer out of the
   last round rather than none. See "Real bug found and fixed" below for the real run this came from.
+
+### Hybrid v2 — tighter Tier 1 grounding, capped Tier 2/3 cost, gated escalation
+
+A real screenshot (`test_login` repo) showed Hybrid producing a fully correct, well-grounded answer
+at **71.5 seconds** — slowest of five methods compared — because the tool loop guessed
+`grep "app.run"` (a Flask idiom; this repo actually calls `uvicorn.run`), got nothing, escalated on
+that single miss, then repeated the same wrong guess repository-wide. The correct answer came
+entirely from Tier 1's seed context; the agentic layer added zero value that run. Four targeted
+changes, all confined to `HybridRetrievalStrategy.cs`:
+
+1. **Tier 1 now chunks via `GraphSymbolChunker` instead of `CodeChunker.ChunkFiles`** — the same
+   real-symbol-boundary reader `GraphSymbolVectorRetrievalStrategy` (Method E) already uses, filtered
+   to the graph-pruned candidate files, with a fallback to the original line-based chunker if it
+   produces nothing (e.g. a file type Graphify's AST extraction doesn't cover).
+2. **A wall-clock cap, `MaxToolLoopSeconds = 10`, independent of round count** — checked
+   unconditionally at the top of every loop iteration, taking priority over every other rule
+   (including "must search since escalating") when they conflict. `MaxToolRounds = 6` alone never
+   protected against slow individual LLM round-trips, which is what actually produced the 71.5s run,
+   not round count.
+3. **Escalation now requires `MinRestrictedMissesBeforeEscalation = 2` real failed restricted
+   searches**, tracked via a `restrictedMisses` counter fed by `Grep`/`Glob`'s return type changing
+   from a plain `string` to `(string Observation, bool Found)`. One wrong guess is no longer
+   sufficient to abandon a correct Tier 1 seed — unless Tier 1 found zero candidates to begin with,
+   in which case escalation is still immediate (nothing to try restricted). Deliberately **not** a
+   hardcoded ban on specific guessed strings like `app.run` — that fix wouldn't generalize to the
+   next framework's wrong guess; requiring real evidence does.
+4. The system prompt now explicitly says skipping tools entirely is a good outcome when the
+   candidates already answer the question, not just a technically-available shortcut.
+
+**Verified real result**: re-running the exact `test_login` question type that produced the
+71.5s/`app.run` run — Tier 1's seed now cites real function-anchored chunks (every `StartLine`
+lands on a real `def`, spot-checked the same way Method E's chunks were), the model's one `grep
+login` succeeded on the first try, and it correctly stopped with **zero escalation** — down to
+43 seconds, with the remaining time attributable to two genuinely necessary LLM round-trips (decide
+the one correct search, decide it's done) rather than 6+ wasted calls chasing a wrong guess. A second
+run (the earlier `docs/encoding-quality.md`-only weak-seed case) resolved via a lucky first grep +
+read without ever needing to escalate — a benign outcome, not proof of the 2-miss-then-unlock path
+specifically. That path (`seedFiles.Count > 0 && restrictedMisses < 2` → reject; otherwise → unlock)
+is deterministic control flow, not model-dependent behavior, and was verified by direct code review
+rather than forcing a third multi-minute live run — noted here explicitly rather than overclaiming
+"verified live" for that one branch.
 
 ### Real bug found and fixed via live testing
 

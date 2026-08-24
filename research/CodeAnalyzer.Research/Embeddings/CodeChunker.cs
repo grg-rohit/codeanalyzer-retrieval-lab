@@ -5,7 +5,14 @@ using System.Linq;
 
 namespace CodeAnalyzer.Research.Embeddings;
 
-public sealed record CodeChunk(string FilePath, int StartLine, int EndLine, string Text);
+/// <summary>
+/// SymbolLabel/Community/RelatedSymbols are populated only by
+/// <see cref="Retrieval.GraphSymbolChunker"/> (graph-derived symbol chunks)
+/// — always null for the line-based chunks this file produces.
+/// </summary>
+public sealed record CodeChunk(
+    string FilePath, int StartLine, int EndLine, string Text,
+    string? SymbolLabel = null, string? Community = null, IReadOnlyList<string>? RelatedSymbols = null);
 
 /// <summary>
 /// Deliberately simple, line-based chunking with a small overlap — no AST
