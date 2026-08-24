@@ -258,6 +258,64 @@ settings, escalated with that reason explicitly stated, then actually searched
 (~264s vs ~2.5s for the original failing run), since correcting a model that wants to stop costs
 extra round-trips — a real, worthwhile trade for no longer being wrong.
 
+**Hybrid v2 — real bug found and fixed: one wrong guess could burn 71.5 seconds.** A `test_login`
+run produced a fully correct answer, but at 71.5s — slowest of five methods — because the loop
+guessed `grep "app.run"` (Flask idiom; this app calls `uvicorn.run`), got nothing, escalated on that
+single miss, then repeated the same wrong guess repository-wide. The correct content came entirely
+from Tier 1's seed; the agentic layer added nothing that run. Fixed with three changes: Tier 1 now
+chunks via `GraphSymbolChunker` (Method E's real-symbol-boundary reader) instead of arbitrary line
+windows; a 10-second wall-clock cap on the tool loop, independent of round count (round count was
+never the bottleneck — slow individual LLM calls under real load were); and escalation now requires
+2 real failed restricted searches, not 1, unless Tier 1 found zero candidates. Deliberately not a
+hardcoded ban on `app.run` specifically — that wouldn't generalize to the next framework's wrong
+guess. **Verified**: the same question type now resolves in ~43s with zero escalation (one correct
+`grep`, model stopped correctly) instead of 6+ wasted calls chasing the wrong guess.
+
+### Method E — Vector (graph-symbol)
+
+```text
+question → chunks anchored at real Graphify symbol boundaries (not arbitrary line windows) → embed → search → answer
+```
+
+Implemented in `GraphSymbolVectorRetrievalStrategy` + `GraphSymbolChunker`. Answers the narrow
+question Method B's line-based chunking can't: does chunking at real function/class boundaries
+retrieve better than arbitrary 40-line windows? Deliberately v1-scoped per direct instruction — no
+generated community summaries, no route-specific logic, no new AST parser, no parent-child
+expansion. Reuses Graphify's own already-built `graph.json` (the same file Method A and Hybrid's
+Tier 1 already read) instead of parsing code a second time: each node has a starting line
+(`source_location`, e.g. `"L401"`) but never an end line — Graphify records where a symbol starts,
+not where it stops — so `GraphSymbolChunker` estimates the end as the next symbol's start line in
+the same file (capped at 120 lines), falling back to a fixed 40-line window (same width Method B's
+own chunker uses) for the last symbol in a file. `CodeChunk` gained three new optional fields
+(`SymbolLabel`, `Community`, `RelatedSymbols`, all defaulting to `null`) rather than a second chunk
+type, so every existing call site (Method B, Hybrid's Tier 1) compiles and behaves identically
+unchanged. No backend choice, no on-disk persistence — deliberately, since a real repo's symbol
+count is far smaller than its line-chunk count (see below), making fresh re-embedding on every index
+cheap enough that the extra complexity isn't worth it for this comparison.
+
+**Real bug found and fixed via live testing**: Graphify's `graph.json` nodes aren't all real
+symbols — file-level nodes (one per file, `file_type: "code"` but not a function) and
+docstring/comment nodes (`file_type: "rationale"`/`"document"`, `label` = the docstring's own prose
+text) are mixed in with real functions. The first version chunked all of them indiscriminately,
+producing junk 1-line chunks and symbol labels that were actually docstring prose (e.g. `symbol=
+"FFmpeg service — multi-video, slug-based adaptive HLS encoding. Each video gets…"` instead of a
+real function name). Verified against this repository's own `graph.json`: `"_callable": true`
+cleanly separates 68 real function/class nodes (clean labels like `"slugify()"`) from 92
+file/docstring/document nodes — fixed by filtering to `_callable: true` before chunking. Every node
+(callable or not) still feeds the label lookup used to resolve `RelatedSymbols`, since a `"calls"`
+edge could in principle target any node id.
+
+**Verified real result, chunk count and quality both** (this repository, `embeddinggemma:latest`):
+68 real function-level chunks (all `source_location`-anchored — spot-checked, every `StartLine`
+lands exactly on a real `def` line, not off by one), max chunk length 87 lines (well under the
+120-line cap), and indexing completed in ~4.8 seconds — vs. Method B's 10,261 line-based chunks
+for the same repository, roughly 150x fewer embed calls. On "which file/function determines the HLS
+segment duration during encoding," it retrieved `_build_cmd()` in `app/ffmpeg_service.py` — the
+actual function constructing the real `ffmpeg` command with `-hls_time SEGMENT_DURATION` — a more
+directly useful result than a documentation page mentioning the setting, and a genuine, real
+data point in favor of the hypothesis this experiment exists to test (not yet a rigorous multi-question
+benchmark, but a real first result rather than a hypothetical one).
+
 ## Evaluation metrics
 
 - **Retrieval — file precision/recall**: exact (case-insensitive, substring) match between retrieved

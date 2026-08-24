@@ -672,6 +672,7 @@ public partial class MainWindowViewModel : ObservableObject
                 vectorStrategy,
                 new GrepGlobReadRetrievalStrategy(answerProvider, AnswerModel),
                 new HybridRetrievalStrategy(EmbeddingModel, _httpClient, answerProvider, AnswerModel),
+                new GraphSymbolVectorRetrievalStrategy(EmbeddingModel, _httpClient),
             ];
             var runner = new ExperimentRunner(strategies, answerProvider, AnswerModel);
 
@@ -844,6 +845,7 @@ public partial class MainWindowViewModel : ObservableObject
             report.AppendLine($"| Backend | graphify | {stats.VectorBackend} |");
             report.AppendLine("| Direct (grep/glob/read) | no pre-built index — 0ms | |");
             report.AppendLine($"| Vector+Graph (Agentic) | indexing time: {stats.HybridIndexingMs}ms — no persisted index | | |");
+            report.AppendLine($"| Vector (graph-symbol) | {stats.GraphSymbolChunks} chunks | indexing time: {stats.GraphSymbolIndexingMs}ms — no persisted index | |");
             report.AppendLine();
         }
 

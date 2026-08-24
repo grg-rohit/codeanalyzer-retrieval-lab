@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -29,6 +30,8 @@ public sealed class HybridRetrievalStrategy(
 {
     private const int SeedTopK = 5;
     private const int MaxToolRounds = 6;
+    private const int MaxToolLoopSeconds = 10; // wall-clock cap, independent of round count — a real 71s run wasn't caused by too many rounds, it was slow individual LLM round-trips under real load, which MaxToolRounds alone doesn't protect against.
+    private const int MinRestrictedMissesBeforeEscalation = 2; // one wrong guess (verified real case: "grep app.run" on a uvicorn app) shouldn't be enough to abandon a correct Tier 1 seed.
     private const int MaxMatches = 20;
     private const int MaxMatchLineLength = 200;
     private const int MaxReadLines = 200;
@@ -81,6 +84,8 @@ public sealed class HybridRetrievalStrategy(
         var allowedFiles = seedFiles.Count > 0 ? new HashSet<string>(seedFiles, StringComparer.OrdinalIgnoreCase) : null;
         var hasEscalated = allowedFiles is null; // true immediately if Tier 1 found nothing — already unrestricted from round 0
         var searchedSinceEscalation = false;
+        var restrictedMisses = 0;
+        var loopStopwatch = Stopwatch.StartNew();
         var transcript = new StringBuilder();
         var messages = new List<ChatMessage>
         {
@@ -90,6 +95,17 @@ public sealed class HybridRetrievalStrategy(
 
         for (var round = 0; round < MaxToolRounds; round++)
         {
+            // Real bug found via live testing: a wrong-but-plausible single
+            // guess (e.g. "grep app.run" on a uvicorn app) could still
+            // burn 71 seconds via escalation + repeated searching even
+            // though round count never got close to MaxToolRounds — the
+            // cost was slow individual LLM round-trips, not round count.
+            // This check takes priority over every rule below it,
+            // including "must search since escalating": bounding
+            // worst-case latency wins when the two conflict.
+            if (loopStopwatch.Elapsed.TotalSeconds >= MaxToolLoopSeconds)
+                break;
+
             var reply = await chatProvider.GenerateAsync(chatModel, messages, cancellationToken);
             messages.Add(new ChatMessage { Role = "assistant", Content = reply });
 
@@ -121,6 +137,23 @@ public sealed class HybridRetrievalStrategy(
 
             if (action.Value.Verb == "escalate")
             {
+                // Real bug found via live testing: one failed restricted
+                // grep was enough to trigger escalation, even when the
+                // failure was the model's own wrong guess (a Flask idiom
+                // grepped against a FastAPI app) rather than genuine
+                // evidence the candidates lack the answer. Require real
+                // evidence — at least MinRestrictedMissesBeforeEscalation
+                // failed restricted searches — before honoring it, unless
+                // Tier 1 found no candidates at all (nothing to try
+                // restricted in that case).
+                if (seedFiles.Count > 0 && restrictedMisses < MinRestrictedMissesBeforeEscalation)
+                {
+                    var correction = $"Escalation needs more evidence — {restrictedMisses}/{MinRestrictedMissesBeforeEscalation} failed restricted searches so far. Try a different concrete code signal in the candidate files first.";
+                    transcript.Append($"[system] {correction}\n\n");
+                    messages.Add(new ChatMessage { Role = "user", Content = correction });
+                    continue;
+                }
+
                 allowedFiles = null;
                 hasEscalated = true;
                 searchedSinceEscalation = false;
@@ -132,9 +165,11 @@ public sealed class HybridRetrievalStrategy(
                 continue;
             }
 
-            var result = ExecuteAction(action.Value, allowedFiles, touchedFiles);
+            var (result, found) = ExecuteAction(action.Value, allowedFiles, touchedFiles);
             if (hasEscalated)
                 searchedSinceEscalation = true;
+            else if (allowedFiles is not null && !found && action.Value.Verb is "grep" or "glob")
+                restrictedMisses++;
             log.Add($"[TOOL] {action.Value.Verb} {action.Value.Args} -> {Summarize(result)}");
             transcript.Append($"ACTION: {action.Value.Raw}\n{result}\n\n");
             messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION:\n{result}" });
@@ -156,7 +191,20 @@ public sealed class HybridRetrievalStrategy(
         if (candidateFiles.Count == 0)
             return ([], string.Empty);
 
-        var chunks = CodeChunker.ChunkFiles(_repositoryPath!, candidateFiles).ToList();
+        // Real symbol boundaries instead of arbitrary line windows — same
+        // GraphSymbolChunker already verified for Vector (graph-symbol)
+        // (real function/class boundaries, _callable-filtered). Falls back
+        // to the original line-based chunker if this produces nothing —
+        // e.g. the candidate files aren't a language Graphify's AST
+        // extraction covers — so this proven Tier 1 path never goes
+        // silently empty.
+        var candidateSet = new HashSet<string>(candidateFiles, StringComparer.OrdinalIgnoreCase);
+        var graphJsonPath = Path.Combine(_repositoryPath!, "graphify-out", "graph.json");
+        var chunks = GraphSymbolChunker.ChunkFromGraph(_repositoryPath!, graphJsonPath)
+            .Where(c => candidateSet.Contains(c.FilePath))
+            .ToList();
+        if (chunks.Count == 0)
+            chunks = CodeChunker.ChunkFiles(_repositoryPath!, candidateFiles).ToList();
         if (chunks.Count == 0)
             return ([], string.Empty);
 
@@ -205,6 +253,10 @@ public sealed class HybridRetrievalStrategy(
         "explain", "overview", or "structure" — that's not how code is written, and will usually find
         nothing. Instead search for concrete code signals: entrypoint files, route registration,
         imports, class/function names, config usage, framework identifiers, dependency files.
+
+        If the candidate files above already answer the question, don't call any tools — respond
+        directly with no ACTION line. Skipping tools entirely is a good outcome when the candidates
+        are enough, not a shortcut to avoid.
 
         Issue exactly one ACTION per response. Once you have enough context to answer (or after a few
         rounds), respond with your answer as plain text with no ACTION line.
@@ -265,7 +317,7 @@ public sealed class HybridRetrievalStrategy(
         return StripWrappingQuotes(args);
     }
 
-    private string ExecuteAction((string Raw, string Verb, string Args) action, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
+    private (string Observation, bool Found) ExecuteAction((string Raw, string Verb, string Args) action, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
     {
         try
         {
@@ -273,18 +325,18 @@ public sealed class HybridRetrievalStrategy(
             {
                 "grep" => Grep(CleanSearchPattern(action.Args), allowedFiles, touchedFiles),
                 "glob" => Glob(CleanSearchPattern(action.Args), allowedFiles, touchedFiles),
-                "read" => Read(action.Args, touchedFiles),
-                _ => "Unknown action.",
+                "read" => (Read(action.Args, touchedFiles), true),
+                _ => ("Unknown action.", false),
             };
         }
         catch (Exception ex)
         {
-            return $"Error: {ex.Message}";
+            return ($"Error: {ex.Message}", false);
         }
     }
 
-    /// <summary>Restricted (allowedFiles non-null): scans only the candidate files directly — cheap, matching Tier 2's "don't walk the whole repo" goal. Unrestricted (post-escalation): walks the whole tree, same as GrepGlobReadRetrievalStrategy.Grep.</summary>
-    private string Grep(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
+    /// <summary>Restricted (allowedFiles non-null): scans only the candidate files directly — cheap, matching Tier 2's "don't walk the whole repo" goal. Unrestricted (post-escalation): walks the whole tree, same as GrepGlobReadRetrievalStrategy.Grep. Found is only meaningful for restricted-scope miss tracking — always true once unrestricted.</summary>
+    private (string Observation, bool Found) Grep(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
     {
         var candidateFiles = allowedFiles is null
             ? EnumerateFiles(_repositoryPath!).Select(f => Path.GetRelativePath(_repositoryPath!, f))
@@ -319,12 +371,12 @@ public sealed class HybridRetrievalStrategy(
 
         var scopeNote = allowedFiles is null ? string.Empty : " (restricted to candidate files — ACTION: escalate to search the whole repository)";
         return matches.Count == 0
-            ? $"No matches for \"{pattern}\"{scopeNote}."
-            : string.Join('\n', matches) + (matches.Count >= MaxMatches ? "\n(truncated)" : string.Empty);
+            ? ($"No matches for \"{pattern}\"{scopeNote}.", false)
+            : (string.Join('\n', matches) + (matches.Count >= MaxMatches ? "\n(truncated)" : string.Empty), true);
     }
 
-    /// <summary>Restricted: filters the candidate files by name pattern directly, no tree walk. Unrestricted: walks the whole tree, same as GrepGlobReadRetrievalStrategy.Glob.</summary>
-    private string Glob(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
+    /// <summary>Restricted: filters the candidate files by name pattern directly, no tree walk. Unrestricted: walks the whole tree, same as GrepGlobReadRetrievalStrategy.Glob. Found is only meaningful for restricted-scope miss tracking.</summary>
+    private (string Observation, bool Found) Glob(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
     {
         var filePattern = pattern.StartsWith("**/", StringComparison.Ordinal) ? pattern[3..] : pattern;
 
@@ -350,7 +402,9 @@ public sealed class HybridRetrievalStrategy(
             touchedFiles.Add(relativePath);
 
         var scopeNote = allowedFiles is null ? string.Empty : " (restricted to candidate files — ACTION: escalate to search the whole repository)";
-        return matches.Count == 0 ? $"No files match \"{pattern}\"{scopeNote}." : string.Join('\n', matches);
+        return matches.Count == 0
+            ? ($"No files match \"{pattern}\"{scopeNote}.", false)
+            : (string.Join('\n', matches), true);
     }
 
     private string Read(string args, SortedSet<string> touchedFiles)

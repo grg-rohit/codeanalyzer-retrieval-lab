@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Input.Platform;
 using CodeAnalyzer.Research.Services;
 using CodeAnalyzer.Research.ViewModels;
 
@@ -91,5 +92,19 @@ public partial class MainWindow : Window
         }
 
         _isGraphPaneVisible = !_isGraphPaneVisible;
+    }
+
+    /// <summary>Copies one answer card's full text — added so answers can be pasted elsewhere to compare side by side outside the app.</summary>
+    private async void OnCopyAnswerClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (sender is Control { DataContext: AnswerViewModel answer } && TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+            await clipboard.SetTextAsync(answer.Answer);
+    }
+
+    /// <summary>Copies the question text for one turn, same reason as OnCopyAnswerClick.</summary>
+    private async void OnCopyQuestionClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (sender is Control { DataContext: TurnViewModel turn } && TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+            await clipboard.SetTextAsync(turn.Question);
     }
 }
