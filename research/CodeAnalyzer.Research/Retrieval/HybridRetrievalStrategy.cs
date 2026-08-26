@@ -85,6 +85,7 @@ public sealed class HybridRetrievalStrategy(
         var hasEscalated = allowedFiles is null; // true immediately if Tier 1 found nothing — already unrestricted from round 0
         var searchedSinceEscalation = false;
         var restrictedMisses = 0;
+        var failedActions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var loopStopwatch = Stopwatch.StartNew();
         var transcript = new StringBuilder();
         var messages = new List<ChatMessage>
@@ -165,11 +166,32 @@ public sealed class HybridRetrievalStrategy(
                 continue;
             }
 
+            // Real bug found via live testing (Gemini run): a malformed
+            // pattern like "glob \*routes\*" throws a real .NET exception
+            // (backslash makes Directory.EnumerateFiles' search pattern
+            // look like a rooted/UNC path fragment) — caught, so no crash,
+            // but the model then retried the *exact same* broken pattern
+            // three times in a row, burning the whole round/time budget on
+            // one dead end. Refuse to re-run an action that already failed
+            // this call — short-circuit with a nudge instead of repeating
+            // doomed work.
+            var actionKey = $"{action.Value.Verb}:{CleanSearchPattern(action.Value.Args)}";
+            if (action.Value.Verb is "grep" or "glob" && failedActions.Contains(actionKey))
+            {
+                const string repeatCorrection = "You already tried this exact search and it failed — repeating it won't help. Try a genuinely different pattern, read a file directly, or escalate.";
+                log.Add($"[TOOL] {action.Value.Verb} {action.Value.Args} -> (blocked: identical to an already-failed search)");
+                transcript.Append($"ACTION: {action.Value.Raw}\n{repeatCorrection}\n\n");
+                messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION:\n{repeatCorrection}" });
+                continue;
+            }
+
             var (result, found) = ExecuteAction(action.Value, allowedFiles, touchedFiles);
             if (hasEscalated)
                 searchedSinceEscalation = true;
             else if (allowedFiles is not null && !found && action.Value.Verb is "grep" or "glob")
                 restrictedMisses++;
+            if (!found && action.Value.Verb is "grep" or "glob")
+                failedActions.Add(actionKey);
             log.Add($"[TOOL] {action.Value.Verb} {action.Value.Args} -> {Summarize(result)}");
             transcript.Append($"ACTION: {action.Value.Raw}\n{result}\n\n");
             messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION:\n{result}" });
@@ -379,6 +401,14 @@ public sealed class HybridRetrievalStrategy(
     private (string Observation, bool Found) Glob(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
     {
         var filePattern = pattern.StartsWith("**/", StringComparison.Ordinal) ? pattern[3..] : pattern;
+
+        // Real bug found via live testing (Gemini run): a pattern like
+        // "\*routes\*" throws "Second path fragment must not be a drive or
+        // UNC name" from Directory.EnumerateFiles — a leading/embedded
+        // backslash makes the search pattern look like a rooted path
+        // fragment. Patterns here are filename globs, never real paths, so
+        // strip stray slashes entirely rather than trying to interpret them.
+        filePattern = filePattern.Replace('\\', ' ').Replace('/', ' ').Trim().Replace(" ", "");
 
         List<string> matches;
         if (allowedFiles is null)

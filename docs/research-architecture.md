@@ -341,6 +341,28 @@ is deterministic control flow, not model-dependent behavior, and was verified by
 rather than forcing a third multi-minute live run — noted here explicitly rather than overclaiming
 "verified live" for that one branch.
 
+**Real bug found via a live Gemini run — malformed glob patterns crashed and were retried verbatim.**
+With Gemini actually connected for the first time this session (closing the earlier-documented
+"never exercised live" gap), a real run produced `ACTION: glob \*routes\*` — a backslash-wrapped
+pattern. `Directory.EnumerateFiles`' search-pattern parameter treats an embedded `\` as introducing a
+rooted path fragment, throwing `"Second path fragment must not be a drive or UNC name"` — caught (no
+crash), but the model then reissued the *identical* broken pattern three times in a row, burning the
+whole tool budget on one dead end and producing a near-empty answer. Fixed two ways in
+`HybridRetrievalStrategy`: `Glob` now strips all `\`/`/` characters from the pattern before use
+(patterns here are filename globs, never real paths, so there's nothing legitimate to preserve —
+`\*routes\*` → `*routes*`, verified directly against the exact failing pattern), and a new
+`failedActions` set blocks re-running any `grep`/`glob` whose cleaned `(verb, pattern)` already failed
+this call, short-circuiting with a corrective observation instead of repeating doomed work.
+
+**A second, separate finding from the same comparison, not yet acted on**: both Direct and Hybrid
+grepped the literal words `"entrypoint"` and `"route registration"` — not model guesses, but pulled
+verbatim from this app's own system-prompt guidance ("search for concrete code signals: entrypoint
+files, route registration, imports..."). The example category names in that guidance are apparently
+being treated as literal search terms by more than one model (both `qwen2.5-coder:14b` and Gemini
+did this), rather than translated into real code terms. Documented here as a known, real gap — not
+fixed yet, since it needs its own decision about how to reword the guidance without reintroducing the
+literal-question-wording problem it was written to prevent.
+
 ### Real bug found and fixed via live testing
 
 Models very commonly quote their own search terms (`ACTION: grep "architecture"`, matching normal
