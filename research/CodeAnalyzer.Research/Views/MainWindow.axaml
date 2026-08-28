@@ -215,8 +215,14 @@
 
                     <Button Content="Open Graphify" Command="{Binding OpenGraphifyCommand}" Classes="ghost"
                             HorizontalAlignment="Stretch" Margin="0,10,0,0" />
+
+                    <TextBlock Text="Benchmark" Classes="sectionTitle" />
                     <Button Content="Load Benchmark…" Command="{Binding LoadBenchmarkCommand}" Classes="ghost"
-                            HorizontalAlignment="Stretch" Margin="0,6,0,0" />
+                            HorizontalAlignment="Stretch" />
+                    <Button Content="Generate Sample Benchmark" Command="{Binding GenerateSampleBenchmarkCommand}" Classes="ghost"
+                            HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <TextBlock Text="Benchmark files are JSON arrays. Use expectedFiles for precision/recall; difficulty examples: easy, medium, hard, architecture, dependency, flow, security, database."
+                               TextWrapping="Wrap" FontSize="10" Opacity="0.5" />
                     <Button Content="Export Comparison Report…" Command="{Binding ExportReportCommand}" Classes="ghost"
                             HorizontalAlignment="Stretch" Margin="0,6,0,0" />
                 </StackPanel>
@@ -327,6 +333,16 @@
                         </MultiBinding>
                     </ScrollViewer.IsVisible>
                     <StackPanel Spacing="14">
+                        <Border Background="#181B22" CornerRadius="10" Padding="12">
+                            <Grid ColumnDefinitions="Auto,Auto,*">
+                                <TextBlock Grid.Column="0" Text="Stats scope" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,12,0" />
+                                <RadioButton Grid.Column="1" Content="Current Chat" GroupName="StatsScope"
+                                             IsChecked="{Binding Chat.IsCurrentChatStatsSelected}" Margin="0,0,10,0" />
+                                <RadioButton Grid.Column="2" Content="Repository" GroupName="StatsScope"
+                                             IsChecked="{Binding Chat.IsRepositoryStatsSelected}" />
+                            </Grid>
+                        </Border>
+
                         <StackPanel Spacing="8" IsVisible="{Binding Chat.IndexingStats, Converter={x:Static ObjectConverters.IsNotNull}}">
                             <TextBlock Text="Indexing" FontWeight="SemiBold" FontSize="14" />
                             <Grid ColumnDefinitions="*,*,*,*" x:DataType="vm:MainWindowViewModel">
@@ -365,7 +381,7 @@
                         </StackPanel>
 
                         <StackPanel Spacing="8">
-                            <TextBlock Text="Comparison averages — this session" FontWeight="SemiBold" FontSize="14" />
+                            <TextBlock Text="Comparison averages" FontWeight="SemiBold" FontSize="14" />
                             <ItemsControl ItemsSource="{Binding Chat.AggregateStats}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="persistence:AggregateMethodStats">

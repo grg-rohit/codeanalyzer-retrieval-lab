@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using CodeAnalyzer.Research.Evaluation;
@@ -757,6 +758,80 @@ public partial class MainWindowViewModel : ObservableObject
 
     private bool CanLoadBenchmark() => !IsIndexing && RepositoryPath is not null;
 
+    [RelayCommand]
+    private async Task GenerateSampleBenchmarkAsync()
+    {
+        var path = await _filePicker.PickSaveFileAsync("Generate sample benchmark JSON", "sample-benchmark.json", "json");
+        if (path is null)
+            return;
+
+        var sample = new[]
+        {
+            new BenchmarkQuestion
+            {
+                Repository = RepositoryPath ?? string.Empty,
+                Question = "What is the architecture of this repository and how do the main modules fit together?",
+                ExpectedFiles =
+                [
+                    "app/main.py",
+                    "app/routers/auth.py",
+                    "app/service.py",
+                    "app/database.py",
+                    "requirements.txt",
+                ],
+                ExpectedSymbols = [],
+                Difficulty = "architecture",
+            },
+            new BenchmarkQuestion
+            {
+                Repository = RepositoryPath ?? string.Empty,
+                Question = "How does the login flow work from route handler to token creation?",
+                ExpectedFiles =
+                [
+                    "app/routers/auth.py",
+                    "app/service.py",
+                    "app/models.py",
+                    "app/schemas.py",
+                    "app/config.py",
+                ],
+                ExpectedSymbols = [],
+                Difficulty = "medium",
+            },
+            new BenchmarkQuestion
+            {
+                Repository = RepositoryPath ?? string.Empty,
+                Question = "Which dependencies does this project use for routing, database access, settings, password hashing, and JWT handling?",
+                ExpectedFiles =
+                [
+                    "requirements.txt",
+                    "app/database.py",
+                    "app/config.py",
+                    "app/service.py",
+                ],
+                ExpectedSymbols = [],
+                Difficulty = "dependency",
+            },
+            new BenchmarkQuestion
+            {
+                Repository = RepositoryPath ?? string.Empty,
+                Question = "What is a simple code-level behavior in this repository?",
+                ExpectedFiles =
+                [
+                    "app/main.py",
+                ],
+                ExpectedSymbols = [],
+                Difficulty = "easy",
+            },
+        };
+
+        var json = JsonSerializer.Serialize(sample, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            WriteIndented = true,
+        });
+        await File.WriteAllTextAsync(path, json);
+        IndexStatusText = $"Generated sample benchmark: {Path.GetFileName(path)}";
+    }
+
     /// <summary>
     /// Auto-sends every question from a benchmark JSON file into a new chat
     /// session, one at a time — the same "compare Graph vs Vector with
@@ -849,19 +924,27 @@ public partial class MainWindowViewModel : ObservableObject
             report.AppendLine();
         }
 
-        if (Chat.AggregateStats.Count > 0)
+        // Recomputed fresh from research.db right now, not read from the
+        // Stats panel's cached AggregateStats collection — that cache only
+        // refreshes when the Stats panel is opened or right after a turn if
+        // it was already open, so a report exported later in a session
+        // (after more turns ran with Stats closed) would otherwise write out
+        // numbers computed from however many turns existed at the last
+        // refresh, while the per-turn section below always lists every turn.
+        var freshAggregateStats = Chat.GetFreshAggregateStats();
+        if (freshAggregateStats.Count > 0)
         {
             report.AppendLine("## Comparison averages");
             report.AppendLine();
-            report.AppendLine("| | " + string.Join(" | ", Chat.AggregateStats.Select(s => s.Method)) + " |");
-            report.AppendLine("|---|" + string.Concat(Chat.AggregateStats.Select(_ => "---|")));
-            report.AppendLine("| Turns | " + string.Join(" | ", Chat.AggregateStats.Select(s => s.TurnCount)) + " |");
-            report.AppendLine("| Avg latency (ms) | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgLatencyMs))) + " |");
-            report.AppendLine("| Avg context tokens | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgContextTokens))) + " |");
-            report.AppendLine("| Avg file precision | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgFilePrecision))) + " |");
-            report.AppendLine("| Avg file recall | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgFileRecall))) + " |");
-            report.AppendLine("| Avg symbol recall | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgSymbolRecall))) + " |");
-            report.AppendLine("| Avg score (0-3) | " + string.Join(" | ", Chat.AggregateStats.Select(s => FormatOrDash(s.AvgScore))) + " |");
+            report.AppendLine("| | " + string.Join(" | ", freshAggregateStats.Select(s => s.Method)) + " |");
+            report.AppendLine("|---|" + string.Concat(freshAggregateStats.Select(_ => "---|")));
+            report.AppendLine("| Turns | " + string.Join(" | ", freshAggregateStats.Select(s => s.TurnCount)) + " |");
+            report.AppendLine("| Avg latency (ms) | " + string.Join(" | ", freshAggregateStats.Select(s => FormatOrDash(s.AvgLatencyMs))) + " |");
+            report.AppendLine("| Avg context tokens | " + string.Join(" | ", freshAggregateStats.Select(s => FormatOrDash(s.AvgContextTokens))) + " |");
+            report.AppendLine("| Avg file precision | " + string.Join(" | ", freshAggregateStats.Select(s => FormatOrDash(s.AvgFilePrecision))) + " |");
+            report.AppendLine("| Avg file recall | " + string.Join(" | ", freshAggregateStats.Select(s => FormatOrDash(s.AvgFileRecall))) + " |");
+            report.AppendLine("| Avg symbol recall | " + string.Join(" | ", freshAggregateStats.Select(s => FormatOrDash(s.AvgSymbolRecall))) + " |");
+            report.AppendLine("| Avg score (0-3) | " + string.Join(" | ", freshAggregateStats.Select(s => FormatOrDash(s.AvgScore))) + " |");
             report.AppendLine();
         }
 
