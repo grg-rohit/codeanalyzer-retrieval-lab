@@ -82,6 +82,30 @@ public partial class ResearchChatViewModel : ObservableObject
     }
 
     [ObservableProperty]
+    private bool _isCurrentChatStatsSelected = true;
+
+    partial void OnIsCurrentChatStatsSelectedChanged(bool value)
+    {
+        if (value)
+        {
+            IsRepositoryStatsSelected = false;
+            RefreshAggregateStats();
+        }
+    }
+
+    [ObservableProperty]
+    private bool _isRepositoryStatsSelected;
+
+    partial void OnIsRepositoryStatsSelectedChanged(bool value)
+    {
+        if (value)
+        {
+            IsCurrentChatStatsSelected = false;
+            RefreshAggregateStats();
+        }
+    }
+
+    [ObservableProperty]
     private IndexingStats? _indexingStats;
 
     public ObservableCollection<AggregateMethodStats> AggregateStats { get; } = [];
@@ -92,8 +116,37 @@ public partial class ResearchChatViewModel : ObservableObject
         if (SelectedSession is null)
             return;
 
-        foreach (var stats in _repository.GetAggregateStatsForSession(SelectedSession.Id))
+        var statsList = IsRepositoryStatsSelected
+            ? _repository.GetAggregateStatsForRepository(SelectedSession.Repository)
+            : _repository.GetAggregateStatsForSession(SelectedSession.Id);
+
+        foreach (var stats in statsList)
             AggregateStats.Add(stats);
+    }
+
+    /// <summary>
+    /// Fresh, non-cached aggregate stats, scoped the same way the Stats
+    /// panel is currently scoped (this session or the whole repository, per
+    /// IsRepositoryStatsSelected) — recomputed directly from research.db,
+    /// deliberately bypassing the AggregateStats collection above (which
+    /// only refreshes when the Stats panel is opened, or after a turn if it
+    /// was already open). Real bug found via a real export: ExportReportAsync
+    /// used to read the cached AggregateStats directly, so a report exported
+    /// without Stats having been (re)opened after later turns wrote out
+    /// numbers computed from however many turns existed at the last
+    /// refresh, while the same report's per-turn section always lists every
+    /// turn — a visible mismatch (e.g. "Turns: 2" next to 7 real per-turn
+    /// entries). Export should never be stale relative to what's actually
+    /// in the database.
+    /// </summary>
+    public IReadOnlyList<AggregateMethodStats> GetFreshAggregateStats()
+    {
+        if (SelectedSession is null)
+            return [];
+
+        return IsRepositoryStatsSelected
+            ? _repository.GetAggregateStatsForRepository(SelectedSession.Repository)
+            : _repository.GetAggregateStatsForSession(SelectedSession.Id);
     }
 
     /// <summary>
@@ -138,6 +191,7 @@ public partial class ResearchChatViewModel : ObservableObject
         IsIndexed = false;
         IndexingStats = null;
         IsStatsVisible = false;
+        IsCurrentChatStatsSelected = true;
         AggregateStats.Clear();
     }
 
