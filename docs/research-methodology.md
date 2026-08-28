@@ -367,3 +367,19 @@ across branch switches. Tables: `research_experiments`, `research_questions`, `r
 - **Answer quality itself is judged by the same Ollama model for both methods** (no separate,
   independent judge model) — human scoring exists specifically to provide an independent check on
   this, and should not be skipped when treating results as meaningful.
+- **Real bug, now fixed: a path-separator mismatch silently zeroed out file precision/recall for
+  Vector and Hybrid.** `RetrievalMetrics.ComputeByFiles`/`ComputeSymbolRecall` matched retrieved file
+  paths against `expectedFiles` via plain substring containment. Benchmark JSON always authors
+  `expectedFiles` with forward slashes (`"app/main.py"`), but `VectorRetrievalStrategy` and
+  `HybridRetrievalStrategy` build their retrieved paths with `Path.Combine`/`Path.GetRelativePath` on
+  Windows, which uses backslashes — `"app\main.py".Contains("app/main.py")` is `false`, so every
+  expected-file match silently failed for those two methods regardless of actual retrieval quality.
+  `GraphRetrievalStrategy` and `GraphSymbolVectorRetrievalStrategy` happened to already normalize to
+  forward slashes internally, so their scores were unaffected — which is exactly why the discrepancy
+  wasn't obvious from the numbers alone. Confirmed via a real export where Vector (faiss) showed
+  0.03 precision / 0.04 recall despite its own "files touched" list visibly overlapping the question's
+  real `expectedFiles`; recomputing the same real data through the fixed method gave 0.75 / 0.64.
+  **Any file precision/recall numbers collected before this fix are invalid for Vector and Hybrid and
+  must be re-collected — do not use them in analysis or the paper.** Fixed by normalizing both sides
+  to forward slash inside `RetrievalMetrics` before comparing, so the fix applies uniformly regardless
+  of which strategy's path-building produced the mismatch.
