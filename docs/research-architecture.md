@@ -354,14 +354,97 @@ whole tool budget on one dead end and producing a near-empty answer. Fixed two w
 `failedActions` set blocks re-running any `grep`/`glob` whose cleaned `(verb, pattern)` already failed
 this call, short-circuiting with a corrective observation instead of repeating doomed work.
 
-**A second, separate finding from the same comparison, not yet acted on**: both Direct and Hybrid
-grepped the literal words `"entrypoint"` and `"route registration"` — not model guesses, but pulled
-verbatim from this app's own system-prompt guidance ("search for concrete code signals: entrypoint
-files, route registration, imports..."). The example category names in that guidance are apparently
-being treated as literal search terms by more than one model (both `qwen2.5-coder:14b` and Gemini
-did this), rather than translated into real code terms. Documented here as a known, real gap — not
-fixed yet, since it needs its own decision about how to reword the guidance without reintroducing the
-literal-question-wording problem it was written to prevent.
+**A second, separate finding from the same comparison, now fixed — models grepping literal wording
+instead of code, as a research-validity confound, not just a quality bug.** Both Direct and Hybrid
+grepped the literal words `"entrypoint"` and `"route registration"` — pulled verbatim from this app's
+own system-prompt guidance — and, separately, a real run of Direct grepped `"validate"` and
+`"access token"` straight from the QUESTION itself (`"How does the app validate an access token..."`),
+found nothing (the real code says `decode_access_token`/`get_current_user`), and confidently reported
+"this repository doesn't implement that." This isn't just Direct being weak at search — it's a
+confound for the research comparison itself: it measures whether the question's/prompt's wording
+happens to overlap the code's vocabulary, not whether grep-based retrieval is a good strategy, which
+directly undermines the internal validity of the Graph vs. Direct (and Hybrid) comparison the
+methodology's hypothesis depends on. Fixed two ways, in both `GrepGlobReadRetrievalStrategy` and
+`HybridRetrievalStrategy` (the only two methods with an agentic tool loop where the model chooses its
+own search terms — Graph, Vector, and Vector (graph-symbol) don't have this mechanism at all):
+1. The system prompt's guidance no longer lists quotable English category names ("entrypoint files,
+   route registration...") as examples — it now points at concrete, non-quotable syntax fragments
+   (`def `, `class `, `import `, `@app.`, `@router.`) instead.
+2. A deterministic backstop, `LooksLikeQuestionEcho`: since the prompt already told the model not to
+   repeat the question's own wording and a real run did it anyway (prompt wording alone isn't reliable
+   enforcement, matching every other agentic fix this session), a grep that finds nothing AND whose
+   pattern is a substring of the original question gets a stronger corrective observation naming the
+   problem explicitly, instead of a plain "no matches" that reads exactly like a genuine negative
+   finding. A pattern that's also a real code identifier (e.g. `decode_access_token`) still succeeds
+   normally and never reaches this branch — verified via a reflection-based harness against the exact
+   real question and patterns from the failing run, plus deliberately-chosen real-identifier and
+   too-short-token cases that must NOT trigger it.
+
+### Real bug found and fixed via live testing — Direct's "found the file, never read it" gap
+
+A real run (fastapi_signin, login-flow and data-models questions) showed Direct globbing its way to
+exactly the right filename, then answering "the code snippets and file contents do not show any
+implementation details" without ever issuing a `grep` or `read` on it — a different, milder version
+of the already-fixed zero-action bug: finding a file's *name* isn't the same as having looked at its
+*content*. Fixed by tracking a separate `hasSeenContent` flag (true only after a grep that actually
+matched something, or a real successful read — `IsRealReadContent` filters out `Read`'s own usage/
+refused/not-found/out-of-range messages) and extending the existing "you haven't used a real ACTION
+yet" guard to fire on this case too, with its own more specific correction ("you've found file names
+but haven't looked at any real code content yet"). Verified via a reflection-based harness confirming
+`IsRealReadContent` correctly classifies all of `Read`'s own failure-message shapes as "not real
+content" and a genuine successful read as "real content."
+
+A second, unrelated bug surfaced from the same run: `GrepGlobReadRetrievalStrategy`'s "files touched"
+list showed the identical file twice (`app/routers/auth.py` and `app\routers\auth.py`) — `Grep`/`Glob`
+normalize paths via `Path.GetRelativePath` before adding to `touchedFiles` (native separator —
+backslash on Windows), but `Read()` added whatever raw path string the model typed in its own ACTION
+line, unnormalized. Same root cause and fix pattern as the `RetrievalMetrics` path-separator bug —
+normalize before adding.
+
+The first pass at this fix (normalizing only `Read()`) turned out to be incomplete, caught on a real
+follow-up run: it just moved which two conventions collided, since `Grep`/`Glob` still added the
+unnormalized native separator. Completing it required normalizing **every** `touchedFiles.Add` call
+site in both strategies, not just `Read()`'s: `Grep` and `Glob` in `GrepGlobReadRetrievalStrategy`
+(toward forward-slash, matching `Read()`'s existing direction), and in `HybridRetrievalStrategy`,
+three separate sites — `Grep`, `Glob`, and (a second real bug this same audit turned up) the
+`seedFiles` loop, whose paths come straight from `GraphSymbolChunker`/`CodeChunker`'s `CodeChunk.FilePath`
+(forward-slash, Graphify's convention) and were never normalized like `graphFiles` — all toward
+backslash via the existing `NormalizePath`, Hybrid's own established convention. `seedFiles` also feeds
+`allowedFiles` (Tier 2/3's restricted-mode candidate set), so a restricted-mode `Grep`/`Glob` match's
+`touchedFiles.Add` needed the same fix even after the `seedFiles` loop itself was corrected — the
+inconsistency could otherwise re-enter through that second path. Verified against a real fresh export
+covering all 7 benchmark questions: zero duplicate entries in either strategy's "files touched" list,
+where the unpatched code had shown a visible duplicate.
+
+### Real bug found and fixed via live testing — a script-only file was structurally invisible to Vector (graph-symbol) and Hybrid's Tier 1
+
+Vector (graph-symbol) failed the exact same seed-script question identically across three separate
+runs ("the context does not contain any information about a seed script"), which stopped looking like
+anecdotal variance and started looking systematic. A direct check of the real chunk list (`fastapi_signin`)
+confirmed the cause: `seed.py` produced **zero** chunks from `GraphSymbolChunker.ChunkFromGraph`, in
+either direction — not a ranking or embedding problem. `ChunkFromGraph` only chunks `_callable: true`
+nodes (real function/class definitions) by design (see the docstring/junk-node fix above), and
+`seed.py`'s real content is pure top-level script code — imports and plain statements, zero
+`def`/`class` anywhere — so Graphify correctly extracts zero callable symbols from it, and the chunker
+correctly (but unhelpfully) produces nothing for it. Any script-only file has this exact blind spot,
+invisible to both Vector (graph-symbol) and to `HybridRetrievalStrategy`'s Tier 1 seed-scoring (same
+chunker), regardless of how relevant its content is.
+
+Fixed by tracking every file the graph mentions at all (`allSourceFiles`, populated from every node,
+callable or not) alongside which files ended up with at least one real symbol chunk
+(`filesWithSymbolChunks`); any file in the first set but not the second gets one whole-file fallback
+chunk (capped to `FallbackChunkLines`, same width as a trailing symbol's own tail chunk) instead of
+silently vanishing. Files that already have real symbol chunks are completely unaffected — this only
+fires for the genuinely-empty case. A real edge case surfaced immediately: at least one non-callable
+node (a root/repository-level entry) has a blank `source_file`, which `Path.Combine` resolves to the
+repository directory itself — `File.ReadAllLines` on a directory throws `UnauthorizedAccessException`,
+not `IOException`, crashing the new fallback loop on first run. Fixed by filtering blank `source_file`
+values out of `allSourceFiles` before they're ever treated as a path, and broadening the fallback
+loop's catch to `IOException or UnauthorizedAccessException` as a second line of defense against any
+other degenerate path shape. **Verified against the real repository, before and after**: `seed.py`
+went from zero chunks (confirmed absent from the real 17-chunk list) to one real chunk (18 total),
+ranking **#1** (distance 0.545, comfortably inside `TopK = 5`) for the exact question that had failed
+identically three runs in a row.
 
 ### Real bug found and fixed via live testing
 

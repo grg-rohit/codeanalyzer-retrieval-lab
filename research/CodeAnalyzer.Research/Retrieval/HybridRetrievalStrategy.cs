@@ -73,8 +73,17 @@ public sealed class HybridRetrievalStrategy(
             touchedFiles.Add(file);
 
         var (seedFiles, seedContext) = await ScoreCandidateFilesAsync(graphFiles, question, cancellationToken);
+        // Real bug found while auditing the same path-separator fix applied
+        // to GrepGlobReadRetrievalStrategy: seedFiles' paths come straight
+        // from GraphSymbolChunker/CodeChunker's CodeChunk.FilePath (forward
+        // slash, Graphify's own convention), never normalized like
+        // graphFiles above (NormalizePath, backslash on Windows) — a latent
+        // duplicate-entry risk in "files touched" whenever a seed file's
+        // relative path has a subdirectory, same shape as the Grep/Glob/Read
+        // inconsistency already fixed there, just not yet visibly triggered
+        // in a real export. Normalize here too for the same reason.
         foreach (var file in seedFiles)
-            touchedFiles.Add(file);
+            touchedFiles.Add(NormalizePath(file));
 
         log.Add(seedFiles.Count == 0
             ? "[RAG] Graph pruning found no candidate files — starting Tier 2/3 with no restriction."
@@ -185,7 +194,7 @@ public sealed class HybridRetrievalStrategy(
                 continue;
             }
 
-            var (result, found) = ExecuteAction(action.Value, allowedFiles, touchedFiles);
+            var (result, found) = ExecuteAction(action.Value, allowedFiles, touchedFiles, question);
             if (hasEscalated)
                 searchedSinceEscalation = true;
             else if (allowedFiles is not null && !found && action.Value.Verb is "grep" or "glob")
@@ -271,10 +280,12 @@ public sealed class HybridRetrievalStrategy(
         signal the real answer lives in a file the macro-pruning pass missed — don't just answer based on
         what's visible in the candidates alone when you've spotted a concrete lead pointing elsewhere.
 
-        Do not grep for the user's broad wording directly, such as "architecture", "how it works",
-        "explain", "overview", or "structure" — that's not how code is written, and will usually find
-        nothing. Instead search for concrete code signals: entrypoint files, route registration,
-        imports, class/function names, config usage, framework identifiers, dependency files.
+        Never grep for the question's own wording verbatim, such as "architecture", "how it works",
+        "validate", "access token", "explain", "overview", or "structure" — those are descriptions of
+        what you're looking for, not something the code actually contains, and it will usually find
+        nothing. Instead grep for syntax you'd expect the CODE itself to contain: a function/class
+        definition (`def `, `class `), an import (`import `, `from `), a decorator (`@app.`,
+        `@router.`), a config key, or a specific identifier you've already seen in a candidate file.
 
         If the candidate files above already answer the question, don't call any tools — respond
         directly with no ACTION line. Skipping tools entirely is a good outcome when the candidates
@@ -339,13 +350,13 @@ public sealed class HybridRetrievalStrategy(
         return StripWrappingQuotes(args);
     }
 
-    private (string Observation, bool Found) ExecuteAction((string Raw, string Verb, string Args) action, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
+    private (string Observation, bool Found) ExecuteAction((string Raw, string Verb, string Args) action, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles, string question)
     {
         try
         {
             return action.Verb switch
             {
-                "grep" => Grep(CleanSearchPattern(action.Args), allowedFiles, touchedFiles),
+                "grep" => Grep(CleanSearchPattern(action.Args), allowedFiles, touchedFiles, question),
                 "glob" => Glob(CleanSearchPattern(action.Args), allowedFiles, touchedFiles),
                 "read" => (Read(action.Args, touchedFiles), true),
                 _ => ("Unknown action.", false),
@@ -357,8 +368,26 @@ public sealed class HybridRetrievalStrategy(
         }
     }
 
+    /// <summary>
+    /// Real bug found via live testing (fastapi_signin, "how does the app
+    /// validate an access token" question): the system prompt already says
+    /// not to grep the question's own wording verbatim, but a real run
+    /// still greped "validate"/"access token" literally, found nothing (the
+    /// real code says decode_access_token/get_current_user), and confidently
+    /// reported "this repository doesn't implement that" — a real confound
+    /// for the research comparison itself, not a genuine finding about the
+    /// repository (see docs/research-methodology.md). Prompt wording alone
+    /// already failed once; this is a deterministic backstop that only
+    /// fires when BOTH the grep found nothing AND the pattern was lifted
+    /// straight from the question — a pattern that's also a real code
+    /// identifier still succeeds normally and never reaches this branch.
+    /// Same helper as GrepGlobReadRetrievalStrategy's identical fix.
+    /// </summary>
+    private static bool LooksLikeQuestionEcho(string pattern, string question) =>
+        pattern.Length >= 4 && question.Contains(pattern, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Restricted (allowedFiles non-null): scans only the candidate files directly — cheap, matching Tier 2's "don't walk the whole repo" goal. Unrestricted (post-escalation): walks the whole tree, same as GrepGlobReadRetrievalStrategy.Grep. Found is only meaningful for restricted-scope miss tracking — always true once unrestricted.</summary>
-    private (string Observation, bool Found) Grep(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles)
+    private (string Observation, bool Found) Grep(string pattern, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles, string question)
     {
         var candidateFiles = allowedFiles is null
             ? EnumerateFiles(_repositoryPath!).Select(f => Path.GetRelativePath(_repositoryPath!, f))
@@ -386,15 +415,28 @@ public sealed class HybridRetrievalStrategy(
                 {
                     var text = lines[i].Length > MaxMatchLineLength ? lines[i][..MaxMatchLineLength] + "…" : lines[i];
                     matches.Add($"{relativePath}:{i + 1}: {text}");
-                    touchedFiles.Add(relativePath);
+                    // Real bug found while auditing the seedFiles fix above:
+                    // in restricted mode, relativePath comes straight from
+                    // allowedFiles — built from seedFiles, still forward-
+                    // slash at this point regardless of that fix, since
+                    // that fix only normalized what's added to touchedFiles
+                    // directly, not allowedFiles itself. Normalize here too
+                    // so a restricted-mode grep match can't produce a
+                    // second, differently-separated entry for a file
+                    // graphFiles (Tier 1a, backslash) already touched.
+                    touchedFiles.Add(NormalizePath(relativePath));
                 }
             }
         }
 
         var scopeNote = allowedFiles is null ? string.Empty : " (restricted to candidate files — ACTION: escalate to search the whole repository)";
-        return matches.Count == 0
-            ? ($"No matches for \"{pattern}\"{scopeNote}.", false)
-            : (string.Join('\n', matches) + (matches.Count >= MaxMatches ? "\n(truncated)" : string.Empty), true);
+        if (matches.Count > 0)
+            return (string.Join('\n', matches) + (matches.Count >= MaxMatches ? "\n(truncated)" : string.Empty), true);
+
+        var echoNote = LooksLikeQuestionEcho(pattern, question)
+            ? " — that's wording from the question itself, not a code identifier. Search for something the CODE would actually contain instead: a function/class name, an import, a decorator, or a filename pattern."
+            : ".";
+        return ($"No matches for \"{pattern}\"{scopeNote}{echoNote}", false);
     }
 
     /// <summary>Restricted: filters the candidate files by name pattern directly, no tree walk. Unrestricted: walks the whole tree, same as GrepGlobReadRetrievalStrategy.Glob. Found is only meaningful for restricted-scope miss tracking.</summary>
@@ -428,8 +470,11 @@ public sealed class HybridRetrievalStrategy(
                 .ToList();
         }
 
+        // Same reasoning as Grep above: matches can come from allowedFiles
+        // (forward-slash, from seedFiles) in restricted mode, so normalize
+        // before adding to touchedFiles regardless of source.
         foreach (var relativePath in matches)
-            touchedFiles.Add(relativePath);
+            touchedFiles.Add(NormalizePath(relativePath));
 
         var scopeNote = allowedFiles is null ? string.Empty : " (restricted to candidate files — ACTION: escalate to search the whole repository)";
         return matches.Count == 0
@@ -457,7 +502,17 @@ public sealed class HybridRetrievalStrategy(
         if (clampedStart > lines.Length)
             return $"{relativePath} only has {lines.Length} lines.";
 
-        touchedFiles.Add(relativePath);
+        // Real bug found via live testing (same root cause as
+        // GrepGlobReadRetrievalStrategy's identical fix): Grep/Glob add
+        // paths via Path.GetRelativePath (native separator — backslash on
+        // Windows), but this used to add whatever raw path the model typed
+        // in its own ACTION line — a model-typed forward-slash path never
+        // matched the backslash version of the same file already in the
+        // set, showing the identical file twice in "files touched".
+        // NormalizePath (already used above for Graphify's forward-slash
+        // output) is the same fix in the direction Hybrid already
+        // standardizes on.
+        touchedFiles.Add(NormalizePath(relativePath));
         var sb = new StringBuilder();
         for (var i = clampedStart; i <= clampedEnd; i++)
             sb.AppendLine($"{i}: {lines[i - 1]}");

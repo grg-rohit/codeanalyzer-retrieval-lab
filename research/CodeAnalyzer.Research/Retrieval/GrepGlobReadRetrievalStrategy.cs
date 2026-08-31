@@ -83,6 +83,19 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         transcript.Append($"[auto] glob **/*\n{initialListing}\n\n");
         messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION (repository file listing, provided automatically before your first move):\n{initialListing}" });
 
+        // Real bug found via live testing (fastapi_signin, login-flow and
+        // data-models questions): touchedFiles.Count == 0 alone isn't
+        // enough to catch every "answering without real grounding" case —
+        // a model can glob its way to the exact right filename, see it
+        // genuinely exists (which adds it to touchedFiles), and then answer
+        // anyway with "the file contents aren't shown" without ever
+        // grepping or reading it. That's a real regression from the same
+        // family as the zero-action bug below, just one step further:
+        // finding a file's NAME isn't the same as having looked at its
+        // CONTENT. Tracked separately from touchedFiles, which a bare glob
+        // hit already populates.
+        var hasSeenContent = false;
+
         for (var round = 0; round < MaxRounds; round++)
         {
             var reply = await chatProvider.GenerateAsync(chatModel, messages, cancellationToken);
@@ -100,13 +113,15 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
                 // "commands.txt contains commands to retry a failed ffmpeg
                 // conversion" purely from the filename; the real file was
                 // two unrelated docker compose commands.) Refuse to treat a
-                // no-ACTION reply as final until at least one real action
-                // has actually run — but only up to the second-to-last
+                // no-ACTION reply as final until real code content has
+                // actually been seen — but only up to the second-to-last
                 // round, so a model that keeps refusing to act still gets a
                 // real answer out of the final round instead of none at all.
-                if (touchedFiles.Count == 0 && round < MaxRounds - 1)
+                if (!hasSeenContent && round < MaxRounds - 1)
                 {
-                    const string correction = "You haven't used a real ACTION yet. Your answer must be grounded in file content you actually looked at, not guessed from filenames. Issue exactly one ACTION line (grep/glob/read) before answering.";
+                    var correction = touchedFiles.Count == 0
+                        ? "You haven't used a real ACTION yet. Your answer must be grounded in file content you actually looked at, not guessed from filenames. Issue exactly one ACTION line (grep/glob/read) before answering."
+                        : "You've found file names via glob but haven't actually looked at any real code content yet. A filename alone tells you nothing about what's inside it. Issue a real grep or read on one of the files you found before answering.";
                     transcript.Append($"[system] {correction}\n\n");
                     messages.Add(new ChatMessage { Role = "user", Content = correction });
                     continue;
@@ -118,7 +133,11 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
                 break;
             }
 
-            var observation = ExecuteAction(action.Value, touchedFiles);
+            var observation = ExecuteAction(action.Value, touchedFiles, question);
+            if (action.Value.Verb == "grep" && !observation.StartsWith("No matches for", StringComparison.Ordinal))
+                hasSeenContent = true;
+            else if (action.Value.Verb == "read" && IsRealReadContent(observation))
+                hasSeenContent = true;
             transcript.Append($"ACTION: {action.Value.Raw}\n{observation}\n\n");
             messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION:\n{observation}" });
         }
@@ -141,11 +160,12 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
 
         You don't know this repository's layout yet — start with a glob (e.g. "glob **/*" or "glob *.py")
         to see what files actually exist before you grep for anything, the same way you'd get oriented in
-        an unfamiliar codebase before searching it. When you do grep, search for terms likely to appear in
-        the CODE itself — class names, function names, framework/library keywords, filenames you noticed
-        from your glob — not by repeating words from the question verbatim; grepping the question's own
-        wording (e.g. grepping "architecture" because the question asks about architecture) will usually
-        find nothing, since that's not how code is written.
+        an unfamiliar codebase before searching it. When you do grep, search for syntax you'd expect the
+        CODE itself to contain — a function/class definition (`def `, `class `), an import (`import `,
+        `from `), a decorator (`@app.`, `@router.`), a framework/library keyword, or a filename you
+        noticed from your glob. Never grep for the question's own wording verbatim (e.g. "validate",
+        "access token", "architecture") — that's a description of what you're looking for, not something
+        the code actually contains, and it will find nothing.
 
         Issue exactly one ACTION per response. Once you have enough context to answer (or after a few
         rounds), respond with your answer as plain text with no ACTION line.
@@ -205,13 +225,13 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         return StripWrappingQuotes(args);
     }
 
-    private string ExecuteAction((string Raw, string Verb, string Args) action, SortedSet<string> touchedFiles)
+    private string ExecuteAction((string Raw, string Verb, string Args) action, SortedSet<string> touchedFiles, string question)
     {
         try
         {
             return action.Verb switch
             {
-                "grep" => Grep(CleanSearchPattern(action.Args), touchedFiles),
+                "grep" => Grep(CleanSearchPattern(action.Args), touchedFiles, question),
                 "glob" => Glob(CleanSearchPattern(action.Args), touchedFiles),
                 "read" => Read(action.Args, touchedFiles),
                 _ => "Unknown action.",
@@ -223,7 +243,32 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         }
     }
 
-    private string Grep(string pattern, SortedSet<string> touchedFiles)
+    /// <summary>
+    /// Real bug found via live testing (fastapi_signin, "how does the app
+    /// validate an access token" question): the system prompt already says
+    /// not to grep the question's own wording verbatim, but a real run
+    /// still greped "validate" and "access token" literally, found nothing
+    /// (the real code says decode_access_token/get_current_user), and
+    /// confidently reported "this repository doesn't implement that" — a
+    /// real confound for the research comparison itself, not a genuine
+    /// finding about the repository (see docs/research-methodology.md).
+    /// Prompt wording alone already failed once; this is a deterministic
+    /// backstop that only fires when BOTH the grep found nothing AND the
+    /// pattern was lifted straight from the question — a pattern that's
+    /// also a real code identifier still succeeds normally and never
+    /// reaches this branch.
+    /// </summary>
+    private static bool LooksLikeQuestionEcho(string pattern, string question) =>
+        pattern.Length >= 4 && question.Contains(pattern, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Distinguishes a real Read() success from its own usage/error/out-of-range messages — used to drive the "seen real content" guard, not just "an action ran."</summary>
+    private static bool IsRealReadContent(string observation) =>
+        !observation.StartsWith("Usage:", StringComparison.Ordinal)
+        && !observation.StartsWith("Refused:", StringComparison.Ordinal)
+        && !observation.StartsWith("File not found:", StringComparison.Ordinal)
+        && !observation.Contains(" only has ", StringComparison.Ordinal);
+
+    private string Grep(string pattern, SortedSet<string> touchedFiles, string question)
     {
         var matches = new List<string>();
         foreach (var file in EnumerateFiles(_repositoryPath!))
@@ -248,14 +293,17 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
                 {
                     var text = lines[i].Length > MaxGrepLineLength ? lines[i][..MaxGrepLineLength] + "…" : lines[i];
                     matches.Add($"{relativePath}:{i + 1}: {text}");
-                    touchedFiles.Add(relativePath);
+                    touchedFiles.Add(NormalizeSeparators(relativePath));
                 }
             }
         }
 
-        return matches.Count == 0
-            ? $"No matches for \"{pattern}\"."
-            : string.Join('\n', matches) + (matches.Count >= MaxGrepMatches ? "\n(truncated)" : string.Empty);
+        if (matches.Count > 0)
+            return string.Join('\n', matches) + (matches.Count >= MaxGrepMatches ? "\n(truncated)" : string.Empty);
+
+        return LooksLikeQuestionEcho(pattern, question)
+            ? $"No matches for \"{pattern}\" — that's wording from the question itself, not a code identifier. Search for something the CODE would actually contain instead: a function/class name, an import, a decorator, or a filename pattern."
+            : $"No matches for \"{pattern}\".";
     }
 
     /// <summary>Real, unprompted file listing run automatically before the model's first turn — see RetrieveContextAsync's own comment for why. Not recorded as "touched" (a listing isn't an investigation).</summary>
@@ -284,7 +332,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         {
             var relativePath = Path.GetRelativePath(_repositoryPath!, file);
             matches.Add(relativePath);
-            touchedFiles.Add(relativePath);
+            touchedFiles.Add(NormalizeSeparators(relativePath));
             if (matches.Count >= MaxGrepMatches)
                 break;
         }
@@ -312,12 +360,28 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         if (clampedStart > lines.Length)
             return $"{relativePath} only has {lines.Length} lines.";
 
-        touchedFiles.Add(relativePath);
+        // Real bug found via live testing, in two stages. First: Read()
+        // used to add whatever raw path string the model typed in its own
+        // ACTION line, unnormalized, while Grep/Glob added the native
+        // Path.GetRelativePath separator (backslash on Windows) — a
+        // model-typed forward-slash read of a file Grep/Glob had already
+        // touched showed up as two separate "files touched" entries.
+        // Fixing only Read() (this line) turned out to be incomplete: it
+        // just moved which two conventions collided, since Grep/Glob still
+        // added the unnormalized native separator — confirmed on a real
+        // follow-up run where "app/routers/auth.py" (from this line) and
+        // "app\routers\auth.py" (from Grep/Glob, still unnormalized) were
+        // both listed for the same file. All three of Grep/Glob/Read now
+        // call NormalizeSeparators before adding, so there's one real
+        // convention throughout, not two competing partial fixes.
+        touchedFiles.Add(NormalizeSeparators(relativePath));
         var sb = new StringBuilder();
         for (var i = clampedStart; i <= clampedEnd; i++)
             sb.AppendLine($"{i}: {lines[i - 1]}");
         return sb.ToString();
     }
+
+    private static string NormalizeSeparators(string path) => path.Replace('\\', '/');
 
     /// <summary>Rejects any path that resolves outside the repository — the model's own tool arguments aren't trusted input.</summary>
     private string? ResolveSafePath(string relativePath)
