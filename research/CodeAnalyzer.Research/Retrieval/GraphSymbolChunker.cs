@@ -40,6 +40,13 @@ public static partial class GraphSymbolChunker
         var labelById = new Dictionary<string, string>(StringComparer.Ordinal);
         var symbols = new List<(string Id, string SourceFile, int Line, string? Label, string? Community)>();
 
+        // Every real source file the graph mentions at all, callable or
+        // not — used below to catch a file that has genuinely zero
+        // callable symbols (e.g. seed.py: pure top-level script code, no
+        // `def`/`class` anywhere) so it doesn't silently vanish from this
+        // chunker entirely.
+        var allSourceFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var node in nodesElement.EnumerateArray())
         {
             var id = GetString(node, "id");
@@ -48,6 +55,17 @@ public static partial class GraphSymbolChunker
 
             var label = GetString(node, "label");
             labelById[id] = label ?? id;
+
+            // Real bug found via live testing: at least one non-callable
+            // node (a root/repository-level entry, not a real symbol) has a
+            // blank source_file — Path.Combine(repositoryPath, "") resolves
+            // to the repository directory itself, and File.ReadAllLines on
+            // a directory throws UnauthorizedAccessException, not
+            // IOException, crashing the fallback loop below. Only track
+            // genuinely non-blank paths as real source files.
+            var nodeSourceFile = GetString(node, "source_file");
+            if (!string.IsNullOrWhiteSpace(nodeSourceFile))
+                allSourceFiles.Add(nodeSourceFile);
 
             // Real bug found via live testing: graph.json has file-level
             // nodes (file_type "code", but the whole-file entry, not a
@@ -65,17 +83,17 @@ public static partial class GraphSymbolChunker
             if (!node.TryGetProperty("_callable", out var callableProp) || callableProp.ValueKind != JsonValueKind.True)
                 continue;
 
-            var sourceFile = GetString(node, "source_file");
             var location = GetString(node, "source_location");
             var line = ParseLine(location);
-            if (sourceFile is null || line is null)
+            if (nodeSourceFile is null || line is null)
                 continue;
 
             var community = GetString(node, "community_name");
-            symbols.Add((id, sourceFile, line.Value, label, community));
+            symbols.Add((id, nodeSourceFile, line.Value, label, community));
         }
 
         var relatedSymbolsById = BuildRelatedSymbols(root, labelById);
+        var filesWithSymbolChunks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var fileGroup in symbols.GroupBy(s => s.SourceFile, StringComparer.OrdinalIgnoreCase))
         {
@@ -108,9 +126,57 @@ public static partial class GraphSymbolChunker
                 if (string.IsNullOrWhiteSpace(text))
                     continue;
 
+                filesWithSymbolChunks.Add(fileGroup.Key);
                 var relatedSymbols = relatedSymbolsById.GetValueOrDefault(id);
                 yield return new CodeChunk(sourceFile, start, clampedEnd, text, label, community, relatedSymbols);
             }
+        }
+
+        // Real bug found via live testing (fastapi_signin, seed-script
+        // question, three separate runs — all identically "the context
+        // does not contain any information about a seed script"): a direct
+        // check of the real chunk list confirmed seed.py produces ZERO
+        // chunks above, because it genuinely has zero callable symbols (no
+        // function/class definitions at all — just top-level imports and
+        // statements). That's not a ranking or embedding problem, it's a
+        // structural blind spot in "only chunk real symbols" — any
+        // script-only file becomes permanently invisible to Vector
+        // (graph-symbol) and to Hybrid's Tier 1 seed-scoring, no matter how
+        // relevant its content is. Give any file that ended up with zero
+        // symbol chunks one whole-file fallback chunk instead — capped the
+        // same width as a trailing symbol's own tail chunk, so a large
+        // script-only file doesn't blow out the embedding batch. Files that
+        // already got at least one real symbol chunk are untouched by this;
+        // it only fires for the genuinely-empty case.
+        foreach (var sourceFile in allSourceFiles)
+        {
+            if (filesWithSymbolChunks.Contains(sourceFile))
+                continue;
+
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(Path.Combine(repositoryPath, sourceFile));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Defends against any other degenerate source_file value
+                // that resolves to something File.ReadAllLines can't open
+                // as a real file (a directory, a denied path, etc.) — not
+                // just the specific blank-source_file case already filtered
+                // out above.
+                continue;
+            }
+
+            if (lines.Length == 0)
+                continue;
+
+            var end = Math.Min(lines.Length, FallbackChunkLines);
+            var text = string.Join('\n', lines[..end]);
+            if (string.IsNullOrWhiteSpace(text))
+                continue;
+
+            yield return new CodeChunk(sourceFile, 1, end, text, SymbolLabel: null, Community: null, RelatedSymbols: null);
         }
     }
 
