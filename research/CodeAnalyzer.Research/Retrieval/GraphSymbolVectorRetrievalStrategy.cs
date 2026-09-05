@@ -23,7 +23,9 @@ namespace CodeAnalyzer.Research.Retrieval;
 /// </summary>
 public sealed class GraphSymbolVectorRetrievalStrategy(string embeddingModel, HttpClient httpClient) : IRetrievalStrategy
 {
-    private const int TopK = 5;
+    private const int MinTopK = 5;
+    private const int MaxTopK = 40;
+    private const double TopKFraction = 0.01;
 
     private readonly GraphRetrievalStrategy _graphStrategy = new();
     private readonly OllamaEmbeddingClient _embeddingClient = new(httpClient, embeddingModel);
@@ -59,7 +61,8 @@ public sealed class GraphSymbolVectorRetrievalStrategy(string embeddingModel, Ht
     public async Task<string> RetrieveContextAsync(string question, CancellationToken cancellationToken = default)
     {
         var queryVector = await _embeddingClient.EmbedOneAsync(question, cancellationToken);
-        var ranked = await _vectorIndex.SearchAsync(queryVector, TopK, cancellationToken);
+        var topK = ComputeTopK(_vectorIndex.Count);
+        var ranked = await _vectorIndex.SearchAsync(queryVector, topK, cancellationToken);
 
         _lastSources = ranked.Select(r => r.Chunk.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
@@ -69,4 +72,25 @@ public sealed class GraphSymbolVectorRetrievalStrategy(string embeddingModel, Ht
     }
 
     public IReadOnlyList<string> GetRetrievedSources() => _lastSources;
+
+    /// <summary>
+    /// Real bug found via live testing against a large real repository
+    /// (REOS: 2,379 symbol chunks, vs. this session's small test repo's 18):
+    /// a fixed top-5 retrieval breadth that works fine when 5 chunks cover a
+    /// quarter of the whole codebase covers roughly 0.2% of a codebase two
+    /// orders of magnitude bigger — nowhere near enough for a broad
+    /// "architecture overview" question, confirmed by real REOS runs
+    /// retrieving 3-4 files touching a tiny, arbitrary slice (billing/audit
+    /// log/error tracking) while never mentioning the actual application
+    /// core. Scales retrieval breadth with the indexed chunk count instead
+    /// of a constant: unaffected on a small repo (18 chunks → clamps to the
+    /// original 5, no regression on the small-repo results already
+    /// verified), meaningfully broader on a large one (2,379 chunks → 24).
+    /// The 1% fraction and the 5/40 bounds are a reasoned starting point,
+    /// not a proven-optimal constant — re-verify against a real large-repo
+    /// benchmark before trusting the resulting numbers, same as every other
+    /// fix this session.
+    /// </summary>
+    private static int ComputeTopK(int totalChunks) =>
+        Math.Clamp((int)Math.Ceiling(totalChunks * TopKFraction), MinTopK, MaxTopK);
 }

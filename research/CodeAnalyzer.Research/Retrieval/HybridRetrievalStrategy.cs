@@ -28,9 +28,13 @@ namespace CodeAnalyzer.Research.Retrieval;
 public sealed class HybridRetrievalStrategy(
     string embeddingModel, HttpClient httpClient, ILLMProvider chatProvider, string chatModel) : IRetrievalStrategy
 {
-    private const int SeedTopK = 5;
+    private const int MinSeedTopK = 5;
+    private const int MaxSeedTopK = 40;
+    private const double SeedTopKFraction = 0.01; // same scaling as GraphSymbolVectorRetrievalStrategy.ComputeTopK — a fixed top-5 covered a quarter of an 18-chunk test repo but ~0.2% of a real 2,379-chunk one (REOS), confirmed retrieving a tiny, arbitrary slice on a real "architecture overview" question.
     private const int MaxToolRounds = 6;
-    private const int MaxToolLoopSeconds = 10; // wall-clock cap, independent of round count — a real 71s run wasn't caused by too many rounds, it was slow individual LLM round-trips under real load, which MaxToolRounds alone doesn't protect against.
+    private const int BaseToolLoopSeconds = 10; // wall-clock cap, independent of round count — a real 71s run wasn't caused by too many rounds, it was slow individual LLM round-trips under real load, which MaxToolRounds alone doesn't protect against.
+    private const int MaxToolLoopSecondsCeiling = 45;
+    private const int NodesPerExtraSecond = 200; // real bug found via live testing: this cap was tuned entirely against a 36-node test repo; a real 4,232-node repo (REOS) gave the agentic loop the same 10 seconds regardless, nowhere near enough to explore a repository two orders of magnitude larger. Scales with the graph's own already-computed node count instead of a constant.
     private const int MinRestrictedMissesBeforeEscalation = 2; // one wrong guess (verified real case: "grep app.run" on a uvicorn app) shouldn't be enough to abandon a correct Tier 1 seed.
     private const int MaxMatches = 20;
     private const int MaxMatchLineLength = 200;
@@ -65,7 +69,7 @@ public sealed class HybridRetrievalStrategy(
         var touchedFiles = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // --- Tier 1: Graphify macro-prune, then a throwaway localized vector score ---
-        var graphContext = await _graphStrategy.RetrieveContextAsync(question, cancellationToken);
+        var graphContext = DeduplicateLines(await _graphStrategy.RetrieveContextAsync(question, cancellationToken));
         var graphFiles = _graphStrategy.GetRetrievedSources()
             .Select(NormalizePath)
             .ToList();
@@ -95,6 +99,8 @@ public sealed class HybridRetrievalStrategy(
         var searchedSinceEscalation = false;
         var restrictedMisses = 0;
         var failedActions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var maxToolLoopSeconds = ComputeMaxToolLoopSeconds(_graphStrategy.GraphStats?.Nodes ?? 0);
+        log.Add($"[RAG] Tool-loop time budget: {maxToolLoopSeconds}s (scaled from {_graphStrategy.GraphStats?.Nodes ?? 0} graph nodes).");
         var loopStopwatch = Stopwatch.StartNew();
         var transcript = new StringBuilder();
         var messages = new List<ChatMessage>
@@ -113,7 +119,7 @@ public sealed class HybridRetrievalStrategy(
             // This check takes priority over every rule below it,
             // including "must search since escalating": bounding
             // worst-case latency wins when the two conflict.
-            if (loopStopwatch.Elapsed.TotalSeconds >= MaxToolLoopSeconds)
+            if (loopStopwatch.Elapsed.TotalSeconds >= maxToolLoopSeconds)
                 break;
 
             var reply = await chatProvider.GenerateAsync(chatModel, messages, cancellationToken);
@@ -250,7 +256,8 @@ public sealed class HybridRetrievalStrategy(
         }
 
         var queryVector = await _embeddingClient.EmbedOneAsync(question, cancellationToken);
-        var ranked = await localIndex.SearchAsync(queryVector, SeedTopK, cancellationToken);
+        var seedTopK = ComputeSeedTopK(chunks.Count);
+        var ranked = await localIndex.SearchAsync(queryVector, seedTopK, cancellationToken);
 
         var files = ranked.Select(r => r.Chunk.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var context = string.Join("\n\n", ranked.Select(r =>
@@ -528,6 +535,62 @@ public sealed class HybridRetrievalStrategy(
     }
 
     private static string NormalizePath(string path) => path.Replace('/', Path.DirectorySeparatorChar);
+
+    /// <summary>Same scaling formula as GraphSymbolVectorRetrievalStrategy.ComputeTopK — see that method's doc comment for the real-world evidence (REOS) motivating it. Applied here to Tier 1b's own candidate-file re-scoring, which has the identical "fixed top-5 doesn't scale" problem.</summary>
+    private static int ComputeSeedTopK(int candidateChunkCount) =>
+        Math.Clamp((int)Math.Ceiling(candidateChunkCount * SeedTopKFraction), MinSeedTopK, MaxSeedTopK);
+
+    /// <summary>
+    /// Real bug found via live testing: BaseToolLoopSeconds (10s) was tuned
+    /// entirely against a 36-node test repository and never re-validated at
+    /// a real large-repo scale. A real 4,232-node repository (REOS) gave
+    /// the agentic loop the same 10 seconds a 36-node repo gets — nowhere
+    /// near enough room to meaningfully explore a codebase two orders of
+    /// magnitude larger. Scales the cap off the graph's own already-known
+    /// node count (no extra cost to obtain) rather than a constant;
+    /// unaffected on the small test repo (36 nodes → still clamps to the
+    /// original 10s), meaningfully more room on a large one (4,232 nodes →
+    /// 31s), capped so a bad run still can't run away indefinitely. The
+    /// divisor and ceiling are a reasoned starting point, not a
+    /// proven-optimal constant — re-verify against a real large-repo
+    /// benchmark before trusting the resulting numbers.
+    /// </summary>
+    private static int ComputeMaxToolLoopSeconds(int graphNodeCount) =>
+        Math.Clamp(BaseToolLoopSeconds + graphNodeCount / NodesPerExtraSecond, BaseToolLoopSeconds, MaxToolLoopSecondsCeiling);
+
+    /// <summary>
+    /// Real bug found via live testing against a large, densely-connected
+    /// real repository (REOS: 4,232 nodes, 12,022 edges): Hybrid's own
+    /// exported answers showed the same handful of lines (e.g. a symbol's
+    /// description) repeated verbatim dozens of times in a row — most
+    /// plausibly because Graphify's own BFS traversal on a dense graph
+    /// revisits the same node via multiple paths, emitting the same
+    /// NODE/EDGE line more than once, which this method's context-building
+    /// never deduplicated before handing it to the model. In one observed
+    /// case the model's own final answer mirrored that repetition (the same
+    /// four bullet points repeated ~40 times); in another, its answer
+    /// degenerated into repeating two paragraphs ~15 times before cutting
+    /// off — a real quality failure, not just a cost one. Deliberately
+    /// scoped to Hybrid's own copy of the graph context, not
+    /// GraphRetrievalStrategy itself — Method A (Graph) reads that context
+    /// too and is explicitly out of scope for this fix, so Graph's own
+    /// output is completely unaffected; this only cleans the copy Hybrid
+    /// builds its own answer from. Exact-line dedup (not fuzzy/semantic) —
+    /// a byte-identical repeated line carries no information the first
+    /// occurrence didn't already provide, so removing it can't lose
+    /// anything a fuzzier match might have wrongly discarded.
+    /// </summary>
+    private static string DeduplicateLines(string text)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<string>();
+        foreach (var line in text.Split('\n'))
+        {
+            if (seen.Add(line))
+                result.Add(line);
+        }
+        return string.Join('\n', result);
+    }
 
     private static string Summarize(string observation)
     {

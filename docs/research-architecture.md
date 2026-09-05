@@ -446,6 +446,81 @@ went from zero chunks (confirmed absent from the real 17-chunk list) to one real
 ranking **#1** (distance 0.545, comfortably inside `TopK = 5`) for the exact question that had failed
 identically three runs in a row.
 
+### Real bug found and fixed via live testing — fixed-breadth retrieval and a wall-clock cap tuned only against a toy repository both broke on a real large repository
+
+A real comparison against REOS (a large production monorepo — 4,232 graph nodes, 12,022 edges, 2,379
+graph-symbol chunks, roughly two orders of magnitude bigger than this session's small `fastapi_signin`
+test repository) showed both Hybrid and Vector (graph-symbol) degrading sharply on broad "give me the
+system architecture overview" questions, in three distinct, independently diagnosed ways:
+
+1. **Fixed top-5 retrieval breadth doesn't scale with repository size.** `GraphSymbolVectorRetrievalStrategy.TopK`
+   and `HybridRetrievalStrategy.SeedTopK` were both hardcoded at 5. On the 18-chunk test repository,
+   top-5 covers roughly a quarter of the whole codebase — enough breadth for even a broad question. On
+   REOS's 2,379 chunks, top-5 covers about 0.2% of it. Confirmed on real runs: Vector (graph-symbol)
+   retrieved only 3-4 files (45-93 tokens of context) for an architecture question, touching an
+   arbitrary narrow slice (a billing API file, one CRM repository, an error-tracking file) and never
+   mentioning the application's actual core — FastAPI setup, Celery workers, the dozen-plus real domain
+   modules. This hits graph-symbol hardest of all the vector-based methods specifically because its
+   chunks are the smallest and most granular (one function each) — five whole-file or 40-line windows
+   accidentally cover more ground than five individual functions ever could. Fixed by replacing the
+   fixed constant with `ComputeTopK`/`ComputeSeedTopK`, scaling `K` off the real indexed chunk count
+   (`Math.Clamp(ceil(totalChunks × 0.01), 5, 40)`): unaffected on the small test repo (18 chunks still
+   clamps to 5, no regression on already-verified small-repo results), meaningfully broader on REOS
+   (2,379 chunks → 24). Verified directly: `ComputeTopK(18) == 5`, `ComputeTopK(2379) == 24`,
+   `ComputeTopK(0) == 5` (no divide-by-zero/degenerate case), and a huge-repo case correctly clamps to
+   the 40 ceiling rather than growing unbounded.
+
+2. **Hybrid's own exported answers showed the same lines repeated verbatim dozens of times — a real
+   quality bug, not just a cost one.** On REOS, one Hybrid answer repeated the identical four bullet
+   points (`app.models.enums: Contains the enum definitions`, etc.) roughly 40 times in a row; a
+   separate question's answer degenerated into repeating two paragraphs about storage backends roughly
+   15 times before cutting off. This is consistent with Graphify's own BFS traversal on a dense,
+   12,022-edge graph revisiting the same node through multiple paths and emitting the same NODE/EDGE
+   line more than once — content `HybridRetrievalStrategy` never deduplicated before handing it to the
+   model, which then mirrored that repetition in its own final answer. Fixed with `DeduplicateLines`,
+   applied only to the copy of the graph context `HybridRetrievalStrategy` builds its own answer from —
+   deliberately **not** applied inside `GraphRetrievalStrategy` itself, since Method A (Graph) reads
+   that same context and was explicitly out of scope for this round of fixes; Graph's own output is
+   completely untouched. Exact-line, not fuzzy, deduplication — a byte-identical repeated line carries
+   no information the first occurrence didn't already provide. Verified directly: 40 copies of an
+   identical line collapse to exactly 1 with content preserved, genuinely distinct lines keep their
+   original order with duplicates removed, and already-unique text passes through unchanged.
+
+3. **The agentic loop's wall-clock cap was tuned entirely against a 36-node repository and never
+   re-validated at scale.** `MaxToolLoopSeconds = 10` was fixed earlier this session specifically to
+   stop a 71-second run on `fastapi_signin`. A 4,232-node repository got the identical 10 seconds to
+   explore a codebase two orders of magnitude larger. Fixed with `ComputeMaxToolLoopSeconds`, scaling
+   the cap off the graph's own already-computed node count (`BaseToolLoopSeconds + nodeCount / 200`,
+   clamped to `[10, 45]`): unaffected on the small test repo (36 nodes still clamps to 10s), meaningfully
+   more room on REOS (4,232 nodes → 31s), with a ceiling so a bad run still can't run away indefinitely.
+   Verified directly: `ComputeMaxToolLoopSeconds(36) == 10`, `ComputeMaxToolLoopSeconds(4232) == 31`,
+   and a huge-repo case correctly clamps to the 45s ceiling.
+
+All three fixes are scoped entirely to `HybridRetrievalStrategy.cs` and `GraphSymbolVectorRetrievalStrategy.cs`
+— Graph, Vector, and Direct are untouched, per direct instruction to improve only these two methods.
+The scaling constants (1% fraction, 5/40 bounds for top-K; 200-node divisor, 10/45s bounds for the time
+cap) are a reasoned starting point informed by the one large real repository tested, not a proven-optimal
+formula — re-running the REOS benchmark with these fixes in place, and treating the resulting numbers as
+a fresh baseline rather than comparable to any pre-fix run, is the next required step before drawing
+conclusions from them.
+
+**What "scales to any repo size" actually means here, stated precisely rather than claimed broadly.**
+The mechanism is a continuous function of real repository size, not a second hardcoded constant
+swapped in for "large" — so every repository, of any size, gets a `K` and a time budget computed from
+its own real chunk/node count rather than an arbitrary bucket. Two real data points confirm the
+formula lands on sensible values: the small test repo (18 chunks / 36 nodes, both clamp to the
+original floor — no regression) and REOS (2,379 chunks / 4,232 nodes, both meaningfully above the
+floor). **Not yet tested**: a repository in between those two points, to confirm the interpolation
+behaves sensibly rather than just happening to work at the two endpoints it was tuned against; and a
+repository larger than REOS, to see whether the 40-chunk/45-second ceilings still provide enough
+breadth and time once a repo is another order of magnitude bigger, or whether the same narrow-retrieval
+problem this round of fixes targeted would simply reappear past that ceiling. One genuinely
+scale-independent guarantee, confirmed by reading `InMemoryVectorIndex.SearchAsync` directly rather
+than assumed: it uses `.Take(topK)`, which gracefully returns however many chunks actually exist if a
+repository has fewer chunks than the computed `K` calls for — a request for 5 chunks against a 2-chunk
+repository returns 2, not an exception. The floor/ceiling clamps and the fixed-`K`-per-source-file
+assumption elsewhere in this pipeline are not re-verified beyond that one safe case.
+
 ### Real bug found and fixed via live testing
 
 Models very commonly quote their own search terms (`ACTION: grep "architecture"`, matching normal
