@@ -521,6 +521,89 @@ repository has fewer chunks than the computed `K` calls for — a request for 5 
 repository returns 2, not an exception. The floor/ceiling clamps and the fixed-`K`-per-source-file
 assumption elsewhere in this pipeline are not re-verified beyond that one safe case.
 
+### Real bug found and fixed via live testing — infrastructure/manifest files were structurally absent from every index, not just poorly ranked
+
+A real REOS question — "what contribution does docker-compose.yml have in this repo?" — failed on 4 of
+5 methods. Checking the real `docker-compose.yml` (12 services: postgres, redis, api, worker, emailer,
+beat, sse, matcher, sse-relay, graphql, public-pages, error-tracker) against each method's answer showed
+this wasn't a ranking problem:
+
+- **Vector (faiss)** correctly declined to answer — it had genuinely nothing, because YAML isn't in
+  `CodeChunker.IndexableExtensions` at all.
+- **Vector+Graph (Agentic)** escalated to repository-wide search and still failed, but its own tool log
+  showed why: `grep docker-compose\.yml`, `grep docker`, `grep Dockerfile` were all run as **content**
+  searches inside candidate files, never as an attempt to locate or read the file itself by name.
+  `docker-compose.yml` isn't a Graphify graph node (Graphify only parses Python), so it was never a
+  candidate file Hybrid's `Read` action could target in the first place — escalation widened the grep
+  scope, but grep searching file *contents* for the literal string "docker-compose.yml" can never find a
+  file whose *name* is that string.
+- **Direct** read the real file and got the postgres block exactly right (`postgres:16-alpine`,
+  `restart: unless-stopped`), but stopped there — one service block out of twelve, consistent with F6's
+  already-documented early-stopping behavior.
+- **Graph** and **Vector (graph-symbol)** both answered correctly (`public-pages` service, port `8001`,
+  `public_pages_service/Dockerfile` — all confirmed exact against the real file) but neither had actually
+  indexed the compose file. Both derived the answer from `tests/test_public_pages_service.py`, whose
+  test function `test_docker_compose_has_public_pages_service` asserts those exact properties. Correct,
+  but a proxy — accuracy arriving via a test file that happens to encode the compose file's requirements,
+  not via the compose file itself.
+
+**Root cause, not a per-method bug:** Graphify's graph only parses Python, and every chunker in this
+pipeline (`CodeChunker`, `GraphSymbolChunker`) only ever walks or derives chunks from files a Python-aware
+process already found relevant. Infrastructure/manifest files (`docker-compose.yml`, `Dockerfile`,
+`package.json`, CI workflow files, ...) are never nodes, never chunks, in any of the five methods' indexes
+— a structural blind spot shared across the whole comparison, independent of retrieval strategy.
+
+**The fix that was rejected, and why:** the obvious patch is "if the normal approach finds nothing, fall
+back to a repo-wide glob/grep/read, like Direct" for Hybrid and Vector (graph-symbol). Rejected — that
+would import Direct's undirected, LLM-driven trial-and-error search into two methods whose entire
+comparative value in this study is being a *structurally different* strategy (graph-symbol is supposed
+to stay a fast, deterministic, single-shot method — F5 depends on it being bit-identical across runs;
+Hybrid is supposed to stay index-first with search as an escalation, not the default). Giving every
+method an escape hatch to Direct's behavior on a miss would make all five methods converge toward the
+same worst case whenever their primary index misses, undermining the comparison's ability to say
+anything about five *distinct* techniques rather than five ways of eventually doing Direct.
+
+**The fix that was applied — `ManifestChunker.cs`, a new file, index-time only, no new branching logic.**
+A small, fixed, closed set of well-known filename patterns (`docker-compose*.yml`, `Dockerfile`/
+`Dockerfile.*`, `package.json`, `requirements.txt`, `pyproject.toml`, `.env.example`, `Makefile`,
+`.github/workflows/*.yml`) is chunked once, the same way any other file is chunked (200-line windows with
+20-line overlap, whole-file if shorter) and labeled `SymbolLabel: "manifest"`. Wired into both methods
+at the point they already build their own chunk list:
+
+- `GraphSymbolVectorRetrievalStrategy.IndexRepositoryAsync` — concatenated onto `GraphSymbolChunker`'s
+  output before embedding, so manifest chunks compete for ranking in the same single-shot vector search
+  as every code chunk, decided purely by the existing embedding-similarity mechanism. No tool loop, no
+  escalation, no change to the method's deterministic, single-shot identity.
+- `HybridRetrievalStrategy.ScoreCandidateFilesAsync` — concatenated onto Tier 1's candidate chunk list
+  *after* the existing `CodeChunker` fallback check, unconditionally (not filtered by Graphify's
+  candidate-file set, since Graphify can never surface these files as candidates to filter by in the
+  first place). If a manifest chunk ranks into Tier 1's seed context, the tool loop may never need to run
+  at all for this class of question — the fix removes the need for escalation here rather than teaching
+  escalation to search harder.
+
+This is a coverage fix, not a strategy fix: it changes what's *in* each method's index, not *how* either
+method decides what to retrieve from it. Retrieval strategy stays the actual variable under comparison;
+corpus coverage of non-code artifacts is now a controlled, identically-applied constant across both
+methods, the same category of change as the three scaling fixes above.
+
+**Verified directly against the real REOS repository** (not just unit-tested in isolation): `docker-compose.yml`
+is found and chunked at repo-root scope, its chunk text contains the real `public-pages` service block
+including port `8001` (confirmed via direct grep of the source file), all four real per-service
+`Dockerfile`s (root, `public_pages_service/`, `graphql_service/`, `sse_service/`) are found, no `.py`
+source files or `node_modules`/`.git`/`venv` directories are swept in as false positives, the app-scoped
+run correctly finds no `docker-compose.yml` (it lives one level above that scope, unaffected), and the
+small `fastapi_signin` test repo's one real manifest file (`requirements.txt`) is found with no spurious
+matches and no regression in chunk count. 15/15 checks pass.
+
+**What this does not yet fix, stated precisely:** this closes the "manifest files are invisible" gap for
+questions phrased about a specific file, or ones where a manifest file's content is genuinely the closest
+embedding match. It does not give any method real dependency-level reasoning — e.g. understanding that
+`sse-relay` depends on `redis` via `docker-compose.yml`'s `depends_on` field, or that `graphql` is proxied
+through `api`. That would require treating compose relationships as actual graph edges, which would need
+its own separate synthetic graph (Graph/Method A must stay untouched, so it can't be layered onto
+Graphify's existing one) — worth pursuing only once the benchmark set has questions that actually require
+traversal-style reasoning over infrastructure relationships, not just retrieval of a single file's content.
+
 ### Real bug found and fixed via live testing
 
 Models very commonly quote their own search terms (`ACTION: grep "architecture"`, matching normal
