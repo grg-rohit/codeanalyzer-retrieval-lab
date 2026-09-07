@@ -237,11 +237,21 @@ public sealed class HybridRetrievalStrategy(
         // silently empty.
         var candidateSet = new HashSet<string>(candidateFiles, StringComparer.OrdinalIgnoreCase);
         var graphJsonPath = Path.Combine(_repositoryPath!, "graphify-out", "graph.json");
-        var chunks = GraphSymbolChunker.ChunkFromGraph(_repositoryPath!, graphJsonPath)
+        var candidateChunks = GraphSymbolChunker.ChunkFromGraph(_repositoryPath!, graphJsonPath)
             .Where(c => candidateSet.Contains(c.FilePath))
             .ToList();
-        if (chunks.Count == 0)
-            chunks = CodeChunker.ChunkFiles(_repositoryPath!, candidateFiles).ToList();
+        if (candidateChunks.Count == 0)
+            candidateChunks = CodeChunker.ChunkFiles(_repositoryPath!, candidateFiles).ToList();
+
+        // ManifestChunker adds infrastructure/manifest files (docker-compose.yml,
+        // Dockerfile, package.json, ...) regardless of whether Graphify's macro-pruning
+        // surfaced them as candidates — it never can, since its graph is Python-only, so
+        // there's no candidate-file gate to apply here (same reasoning as
+        // GraphSymbolVectorRetrievalStrategy's identical addition). Concatenated after the
+        // fallback check above so a candidate set Graphify's symbol extraction doesn't
+        // cover still gets its CodeChunker fallback, not silently skipped because manifest
+        // chunks alone made the combined list non-empty.
+        var chunks = candidateChunks.Concat(ManifestChunker.ChunkManifestFiles(_repositoryPath!)).ToList();
         if (chunks.Count == 0)
             return ([], string.Empty);
 

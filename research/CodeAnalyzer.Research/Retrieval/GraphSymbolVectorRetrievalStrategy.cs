@@ -45,7 +45,13 @@ public sealed class GraphSymbolVectorRetrievalStrategy(string embeddingModel, Ht
         await _graphStrategy.IndexRepositoryAsync(repositoryPath, cancellationToken);
 
         var graphJsonPath = Path.Combine(repositoryPath, "graphify-out", "graph.json");
-        var chunks = GraphSymbolChunker.ChunkFromGraph(repositoryPath, graphJsonPath).ToList();
+        // ManifestChunker adds a small, fixed set of infrastructure/manifest
+        // files (docker-compose.yml, Dockerfile, package.json, ...) that
+        // Graphify's Python-only graph never sees — see that class's doc
+        // comment for the real REOS failure this closes.
+        var chunks = GraphSymbolChunker.ChunkFromGraph(repositoryPath, graphJsonPath)
+            .Concat(ManifestChunker.ChunkManifestFiles(repositoryPath))
+            .ToList();
 
         const int batchSize = 16;
         for (var i = 0; i < chunks.Count; i += batchSize)
