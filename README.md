@@ -1,3 +1,16 @@
+# CodeAnalyzer Retrieval Lab
+
+Repository analysis and retrieval evaluation platform comparing
+graph-based, vector-based, hybrid, and agentic retrieval approaches.
+
+[![Download for Windows](https://img.shields.io/badge/Download-Windows%20x64-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/grg-rohit/codeanalyzer-retrieval-lab/releases/latest)
+
+[![Build Status](https://github.com/grg-rohit/codeanalyzer-retrieval-lab/actions/workflows/research-release.yml/badge.svg)](https://github.com/grg-rohit/codeanalyzer-retrieval-lab/actions/workflows/research-release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/grg-rohit/codeanalyzer-retrieval-lab)](https://github.com/grg-rohit/codeanalyzer-retrieval-lab/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/grg-rohit/codeanalyzer-retrieval-lab/total)](https://github.com/grg-rohit/codeanalyzer-retrieval-lab/releases)
+
+---
+
 ## Repository Origin & Scope
 
 CodeAnalyzer Retrieval Lab is the public research edition of
