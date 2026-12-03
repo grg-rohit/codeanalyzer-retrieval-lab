@@ -51,6 +51,8 @@ public partial class MainWindowViewModel : ObservableObject
     /// </summary>
     private async Task InitializeAsync()
     {
+        await CheckDependenciesAsync();
+        IsDependencySetupVisible = !_dependenciesReady;
         Chat.LoadAllSessions();
         if (Chat.Sessions.Count > 0)
             Chat.SelectedSession = Chat.Sessions[0];
@@ -585,6 +587,13 @@ public partial class MainWindowViewModel : ObservableObject
     {
         if (RepositoryPath is null)
             return;
+
+        await CheckDependenciesAsync();
+        if (!_dependenciesReady)
+        {
+            IndexStatusText = "Complete dependency setup, then retry indexing.";
+            return;
+        }
 
         IsIndexing = true;
         ProgressLog = string.Empty;
