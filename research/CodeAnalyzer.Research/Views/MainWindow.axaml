@@ -126,6 +126,18 @@
                 <StackPanel Spacing="8">
                     <TextBlock Text="Research" FontSize="20" FontWeight="Bold" />
 
+                    <Button Content="Dependency setup" Command="{Binding ShowDependencySetupCommand}" Classes="ghost" />
+                    <StackPanel Spacing="6" IsVisible="{Binding IsDependencySetupVisible}">
+                        <TextBlock Text="{Binding OllamaSetupStatus}" TextWrapping="Wrap" />
+                        <Button Content="Install Ollama" Command="{Binding InstallOllamaCommand}" Classes="ghost" />
+                        <TextBlock Text="{Binding GraphifySetupStatus}" TextWrapping="Wrap" />
+                        <Button Content="Install Graphify" Command="{Binding InstallGraphifyCommand}" IsEnabled="{Binding !IsInstallingGraphify}" Classes="ghost" />
+                        <Button Content="uv installation" Command="{Binding InstallUvCommand}" Classes="ghost" />
+                        <Button Content="Recheck dependencies" Command="{Binding CheckDependenciesCommand}" IsEnabled="{Binding !IsCheckingDependencies}" Classes="ghost" />
+                        <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsInstallingGraphify}" />
+                        <TextBlock Text="{Binding DependencySetupMessage}" TextWrapping="Wrap" FontSize="12" />
+                    </StackPanel>
+
                     <TextBlock Text="Repository" Classes="sectionTitle" />
                     <Button Content="Select Folder…" Command="{Binding SelectRepositoryCommand}" Classes="ghost" HorizontalAlignment="Stretch" />
                     <TextBlock Text="{Binding RepositoryPathDisplay}" TextWrapping="Wrap" FontSize="12" Opacity="0.65" />

@@ -49,7 +49,7 @@ public sealed class GraphifyRunner
     {
         var startInfo = new ProcessStartInfo
         {
-            FileName = "graphify",
+            FileName = CodeAnalyzer.Research.Services.DependencySetup.Resolve("graphify"),
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
