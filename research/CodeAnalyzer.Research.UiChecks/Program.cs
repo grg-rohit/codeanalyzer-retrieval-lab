@@ -85,7 +85,7 @@ vm.SelectedPage = "Research"; vm.IsInspectorOpen = false; vm.IsSidebarExpanded =
 window.Width = 1100; window.Height = 800; Dispatcher.UIThread.RunJobs();
 var screenshot = window.CaptureRenderedFrame();
 if (screenshot is not null) { Directory.CreateDirectory("artifacts/ui-checks"); screenshot.Save("artifacts/ui-checks/research-workspace.png"); }
-Console.WriteLine("PASS: isolated presentation checks and all six page layouts. No database queries, index runs, or model calls.");
+Console.WriteLine("PASS: isolated regression checks and all six page layouts. Only test-owned vector storage; no user database access or live model calls.");
 
 static void Assert(bool condition, string label) { if (!condition) throw new Exception(label); Console.WriteLine($"PASS {label}"); }
 sealed class NoPicker : IFilePickerService

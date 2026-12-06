@@ -31,6 +31,26 @@ internal static class ObservationChecks
         var symbols = new GraphSymbolVectorRetrievalStrategy("fixture", http);
         await symbols.RetrieveContextAsync("empty index");
         Check(symbols.GetExecutionLog().Any(x => x.Contains("returned=0")), "Symbol-vector logs empty search results");
+        // Exercise the real LangChain/Semantic Kernel integration after security
+        // dependency upgrades; use only test-owned storage and fixed vectors.
+        var database = Path.Combine(fixture, $"langchain-{Guid.NewGuid():N}.sqlite");
+        using (var langchain = new LangChainVectorIndex(database))
+        {
+            await langchain.AddAsync([
+                (new CodeChunk("same.py", 2, 4, "matching content"), new float[] { 1, 0 }),
+                (new CodeChunk("other.py", 5, 7, "orthogonal content"), new float[] { 0, 1 })
+            ]);
+            var hits = await langchain.SearchAsync([1, 0], 2);
+            Check(langchain.Count == 2 && hits.Count == 2 && hits[0].Chunk.FilePath == "same.py"
+                  && hits[0].Chunk.Text == "matching content" && hits[0].Chunk.StartLine == 2
+                  && Math.Abs(hits[0].Distance) < 0.0001 && Math.Abs(hits[1].Distance - 1) < 0.001,
+                  "Patched LangChain dependency preserves vector search, metadata and cosine conversion");
+        }
+        using (var reopened = new LangChainVectorIndex(database, knownChunkCount: 2))
+        {
+            var hits = await reopened.SearchAsync([1, 0], 1);
+            Check(hits.Count == 1 && hits[0].Chunk.FilePath == "same.py", "Patched LangChain reopens persisted vector data");
+        }
     }
     private static void Check(bool condition, string label)
     {

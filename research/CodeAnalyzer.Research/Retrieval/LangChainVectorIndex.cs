@@ -20,8 +20,7 @@ namespace CodeAnalyzer.Research.Retrieval;
 /// indexing/querying so (distance^2)/2 equals cosine distance for unit
 /// vectors, matching every other IVectorIndex's convention (0 = identical,
 /// ~1 = orthogonal). See CodeAnalyzer.Research.csproj's own comment for
-/// why this package is used despite two transitive CVEs neither reachable
-/// through this usage.
+/// the explicit patched SemanticKernel.Core dependency used with this backend.
 ///
 /// dataSource defaults to ":memory:" (session-only, as originally built);
 /// passing a real file path (see VectorIndexCache) makes this reusable

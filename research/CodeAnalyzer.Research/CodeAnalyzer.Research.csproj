@@ -51,15 +51,12 @@
       The real, official LangChain.NET vector store (not a hand-rolled
       substitute) — verified directly: SqLiteVectorDatabase(":memory:", ...)
       + GetOrCreateCollectionAsync + AddAsync/SearchAsync round-trips real
-      vectors and metadata correctly. Deliberately kept despite two
-      transitive vulnerabilities (Microsoft.SemanticKernel.Core critical
-      CVE-2026-25592, an unpatched SQLitePCLRaw high-severity CVE-2025-6965)
-      after reviewing both: the vulnerable code paths (SessionsPythonPlugin
-      file operations; adversarial aggregate SQL) are never reachable
-      through how this tool uses the package. Re-review this comment if
-      LangChain.Databases.Sqlite is ever used beyond simple local vector
-      add/search.
+      vectors and metadata correctly. SemanticKernel.Core is explicitly
+      pinned below to the patched minimum for CVE-2026-25592, overriding
+      LangChain's older transitive dependency. Recheck the full transitive
+      audit and backend compatibility when upgrading these packages.
     -->
     <PackageReference Include="LangChain.Databases.Sqlite" Version="0.17.0" />
+    <PackageReference Include="Microsoft.SemanticKernel.Core" Version="1.71.0" />
   </ItemGroup>
 </Project>

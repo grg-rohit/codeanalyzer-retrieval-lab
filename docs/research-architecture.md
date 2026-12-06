@@ -320,6 +320,14 @@ Do not clear real user sessions during verification; remove only test-owned rows
 
 ## Build and Release
 
+The research project explicitly pins Microsoft.SemanticKernel.Core 1.71.0,
+overriding the older transitive version brought by LangChain.Databases.Sqlite.
+This addresses CVE-2026-25592 / GHSA-2ww3-72rp-wpp4. Compatibility checks cover
+LangChain insertion/search, metadata, cosine-distance conversion and reopening
+test-owned SQLite vector data. The post-upgrade NuGet audit, including transitive
+packages, reported no known vulnerable packages from the configured NuGet source.
+This is an advisory-database check, not a guarantee of absence of vulnerabilities.
+
 ```powershell
 dotnet build research/CodeAnalyzer.Research/CodeAnalyzer.Research.csproj
 dotnet run --project research/CodeAnalyzer.Research
