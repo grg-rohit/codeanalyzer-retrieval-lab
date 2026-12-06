@@ -66,10 +66,14 @@ public sealed class HybridRetrievalStrategy(
             throw new InvalidOperationException("IndexRepositoryAsync must run before RetrieveContextAsync.");
 
         var log = new List<string>();
+        _lastExecutionLog = log;
+        _lastSources = [];
+        var stopReason = $"Round budget exhausted ({MaxToolRounds}).";
         var touchedFiles = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // --- Tier 1: Graphify macro-prune, then a throwaway localized vector score ---
         var graphContext = DeduplicateLines(await _graphStrategy.RetrieveContextAsync(question, cancellationToken));
+        log.AddRange(_graphStrategy.GetExecutionLog());
         var graphFiles = _graphStrategy.GetRetrievedSources()
             .Select(NormalizePath)
             .ToList();
@@ -120,14 +124,19 @@ public sealed class HybridRetrievalStrategy(
             // including "must search since escalating": bounding
             // worst-case latency wins when the two conflict.
             if (loopStopwatch.Elapsed.TotalSeconds >= maxToolLoopSeconds)
+            {
+                stopReason = "Tool-loop time budget reached between rounds.";
                 break;
+            }
 
             var reply = await chatProvider.GenerateAsync(chatModel, messages, cancellationToken);
             messages.Add(new ChatMessage { Role = "assistant", Content = reply });
 
             var action = ParseAction(reply);
+            log.Add($"[ROUND {round + 1}] Scope={(allowedFiles is null ? "repository-wide" : "seed files")}; parsed action={(action is null ? "(none)" : action.Value.Raw)}");
             if (action is null)
             {
+                log.Add($"[MODEL REPLY — not an executed tool]\n{ObservationLog.Preview(reply, 1000)}");
                 // Real bug found via live testing: after escalating, a model
                 // can immediately give up with zero repository-wide
                 // searching — e.g. Tier 1 seeded a single unhelpful doc
@@ -142,12 +151,14 @@ public sealed class HybridRetrievalStrategy(
                 if (hasEscalated && !searchedSinceEscalation && round < MaxToolRounds - 1)
                 {
                     const string correction = "You escalated to repository-wide search but haven't actually searched yet. Issue at least one real grep/glob/read now — don't give up before trying.";
+                    log.Add($"[CORRECTION] {correction}");
                     transcript.Append($"[system] {correction}\n\n");
                     messages.Add(new ChatMessage { Role = "user", Content = correction });
                     continue;
                 }
 
                 transcript.Append(reply).Append('\n');
+                stopReason = "Accepted a no-ACTION reply; exploration ended.";
                 break;
             }
 
@@ -165,6 +176,7 @@ public sealed class HybridRetrievalStrategy(
                 if (seedFiles.Count > 0 && restrictedMisses < MinRestrictedMissesBeforeEscalation)
                 {
                     var correction = $"Escalation needs more evidence — {restrictedMisses}/{MinRestrictedMissesBeforeEscalation} failed restricted searches so far. Try a different concrete code signal in the candidate files first.";
+                    log.Add($"[CORRECTION] {correction}");
                     transcript.Append($"[system] {correction}\n\n");
                     messages.Add(new ChatMessage { Role = "user", Content = correction });
                     continue;
@@ -208,11 +220,13 @@ public sealed class HybridRetrievalStrategy(
             if (!found && action.Value.Verb is "grep" or "glob")
                 failedActions.Add(actionKey);
             log.Add($"[TOOL] {action.Value.Verb} {action.Value.Args} -> {Summarize(result)}");
+            log.Add($"[OBSERVATION]\n{ObservationLog.Preview(result)}");
             transcript.Append($"ACTION: {action.Value.Raw}\n{result}\n\n");
             messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION:\n{result}" });
         }
 
         _lastSources = touchedFiles.ToList();
+        log.Add($"[STOP] {stopReason} Reported sources={_lastSources.Count}; graph references and glob matches do not imply file reads.");
         _lastExecutionLog = log;
         return seedContext + "\n\n" + graphContext + "\n\n" + transcript;
     }
@@ -226,7 +240,10 @@ public sealed class HybridRetrievalStrategy(
         IReadOnlyList<string> candidateFiles, string question, CancellationToken cancellationToken)
     {
         if (candidateFiles.Count == 0)
+        {
+            _lastExecutionLog.Add("[SEED] No graph candidate files; vector seed scoring skipped.");
             return ([], string.Empty);
+        }
 
         // Real symbol boundaries instead of arbitrary line windows — same
         // GraphSymbolChunker already verified for Vector (graph-symbol)
@@ -268,6 +285,8 @@ public sealed class HybridRetrievalStrategy(
         var queryVector = await _embeddingClient.EmbedOneAsync(question, cancellationToken);
         var seedTopK = ComputeSeedTopK(chunks.Count);
         var ranked = await localIndex.SearchAsync(queryVector, seedTopK, cancellationToken);
+        _lastExecutionLog.Add($"[SEED] Scored {chunks.Count} candidate/manifest chunks using in-memory search; requested top K={seedTopK}; returned={ranked.Count}.");
+        _lastExecutionLog.AddRange(ObservationLog.Ranked(ranked));
 
         var files = ranked.Select(r => r.Chunk.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var context = string.Join("\n\n", ranked.Select(r =>

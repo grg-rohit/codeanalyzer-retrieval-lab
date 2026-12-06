@@ -99,7 +99,10 @@ public sealed class ExperimentRunner(
                 FileRecall = fileRecall,
                 SymbolRecall = symbolRecall,
                 VectorBackend = strategy is VectorRetrievalStrategy vectorStrategy ? vectorStrategy.VectorBackendName : null,
-                ExecutionLog = strategy.GetExecutionLog(),
+                ExecutionLog = strategy.GetExecutionLog().Concat(new[] {
+                    $"[SYNTHESIS INPUT] {EstimateTokenCount(context)} whitespace words; {sources.Count} reported sources. Context includes any exploration transcript.",
+                    $"[FINAL GENERATION] Completed with common model {chatModel}; {answer.Length} output characters. Output is model-generated, not proof of source verification."
+                }).ToList(),
             });
             // Notify before starting the next method; retain sequential timing and
             // let callers show a complete answer without awaiting the full turn.

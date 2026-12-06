@@ -21,6 +21,7 @@ public sealed class VectorRetrievalStrategy(string embeddingModel, HttpClient ht
 
     private readonly OllamaEmbeddingClient _embeddingClient = new(httpClient, embeddingModel);
     private IReadOnlyList<string> _lastSources = [];
+    private IReadOnlyList<string> _lastLog = [];
 
     /// <summary>Always "Vector", regardless of backend — the backend choice is recorded separately (see ExperimentResult.VectorBackend), not treated as a different retrieval method.</summary>
     public string Name => "Vector";
@@ -63,16 +64,23 @@ public sealed class VectorRetrievalStrategy(string embeddingModel, HttpClient ht
 
     public async Task<string> RetrieveContextAsync(string question, CancellationToken cancellationToken = default)
     {
+        _lastSources = [];
+        _lastLog = [];
         var queryVector = await _embeddingClient.EmbedOneAsync(question, cancellationToken);
         var ranked = await vectorIndex.SearchAsync(queryVector, TopK, cancellationToken);
 
         _lastSources = ranked.Select(r => r.Chunk.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        _lastLog = new[] {
+            $"[VECTOR] Embedded question using {embeddingModel}; backend={vectorIndex.BackendName}; indexed chunks={vectorIndex.Count}; requested top K={TopK}; returned={ranked.Count}.",
+            "[VECTOR] Hits below supplied chunk content to synthesis. Lower cosine distance ranks earlier; it is not a confidence score."
+        }.Concat(ObservationLog.Ranked(ranked)).ToList();
 
         return string.Join("\n\n", ranked.Select(r =>
             $"{r.Chunk.FilePath} (lines {r.Chunk.StartLine}-{r.Chunk.EndLine}, distance {r.Distance:F3}):\n{r.Chunk.Text}"));
     }
 
     public IReadOnlyList<string> GetRetrievedSources() => _lastSources;
+    public IReadOnlyList<string> GetExecutionLog() => _lastLog;
 
     public void Dispose() => vectorIndex.Dispose();
 }

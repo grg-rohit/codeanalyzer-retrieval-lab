@@ -23,6 +23,6 @@ public interface IRetrievalStrategy
     /// <summary>Source file paths behind the most recent RetrieveContextAsync call.</summary>
     IReadOnlyList<string> GetRetrievedSources();
 
-    /// <summary>Human-readable log lines describing how the most recent RetrieveContextAsync call worked internally — empty for strategies with nothing agentic to show (everything except Hybrid).</summary>
+    /// <summary>Observed retrieval events for the latest call, separate from model context. Older/custom strategies may return no events.</summary>
     IReadOnlyList<string> GetExecutionLog() => [];
 }

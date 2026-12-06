@@ -276,6 +276,27 @@ answers to a chosen Markdown file.
 
 ## Metrics and Interpretation
 
+### Observation logs
+
+All five methods now expose observation logs in the answer panel and Markdown
+comparison export. The existing executionLog field in retrieved-items JSON stores
+them alongside each completed result; no schema migration is required. Older
+answers retain only the logs that were recorded when they ran.
+
+Graph records the query path, extracted source count and a bounded CLI-output
+preview. Vector methods record index size, requested/returned top K, ranked
+file/line/symbol metadata and cosine distances. Direct records its automatic
+listing, parsed actions, actual tool observations, corrective prompts and stop
+reason. Hybrid additionally records graph/seeding results, scope changes,
+blocked searches and budget termination. Model replies without a parsed action
+are explicitly labeled as replies, not executed commands.
+
+The runner appends context word/source counts and final-generation completion.
+Logs are separate diagnostics, never added to retrieval context or model prompts.
+Text previews are capped and marked when truncated. Source references and glob
+matches are not proof of file-content reads, and distances are not confidence
+scores. Logs describe observed behavior; they do not establish answer correctness.
+
 - `LatencyMs` times retrieval only, including exploration-model calls in C/D;
   final synthesis time is excluded.
 - `ContextTokens` is a whitespace word count, not actual model tokens.

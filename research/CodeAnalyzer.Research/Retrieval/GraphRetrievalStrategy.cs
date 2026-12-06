@@ -15,6 +15,7 @@ public sealed partial class GraphRetrievalStrategy : IRetrievalStrategy
     private readonly GraphifyRunner _graphify = new();
     private string? _graphJsonPath;
     private IReadOnlyList<string> _lastSources = [];
+    private IReadOnlyList<string> _lastLog = [];
 
     public string Name => "Graph";
 
@@ -75,12 +76,20 @@ public sealed partial class GraphRetrievalStrategy : IRetrievalStrategy
         if (_graphJsonPath is null)
             throw new InvalidOperationException("IndexRepositoryAsync must run before RetrieveContextAsync.");
 
+        _lastSources = [];
+        _lastLog = [];
         var context = await _graphify.QueryAsync(_graphJsonPath, question, cancellationToken);
         _lastSources = ExtractSourceFiles(context);
+        _lastLog = [
+            "[GRAPH] Queried existing graph with the original question; no query rewriting.",
+            $"[GRAPH] Extracted {_lastSources.Count} distinct source paths from src= markers. These are graph references, not verified file reads.",
+            $"[GRAPH OUTPUT]\n{ObservationLog.Preview(context)}"
+        ];
         return context;
     }
 
     public IReadOnlyList<string> GetRetrievedSources() => _lastSources;
+    public IReadOnlyList<string> GetExecutionLog() => _lastLog;
 
     /// <summary>graphify query's text output embeds each node's file as `[src=path ...]` — pull the distinct file paths out of that.</summary>
     private static IReadOnlyList<string> ExtractSourceFiles(string context)

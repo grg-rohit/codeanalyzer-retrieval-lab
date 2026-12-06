@@ -45,6 +45,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
 
     private string? _repositoryPath;
     private IReadOnlyList<string> _lastSources = [];
+    private List<string> _lastLog = [];
 
     public string Name => "Direct";
 
@@ -60,6 +61,10 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
             throw new InvalidOperationException("IndexRepositoryAsync must run before RetrieveContextAsync.");
 
         var touchedFiles = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        _lastSources = [];
+        _lastLog = [];
+        var log = _lastLog;
+        var stopReason = $"Round budget exhausted ({MaxRounds}).";
         var transcript = new StringBuilder();
         var messages = new List<ChatMessage>
         {
@@ -80,6 +85,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         // These files aren't recorded as "touched" — seeing a name in a
         // listing isn't the same as the model choosing to investigate it.
         var initialListing = ListInitialFiles();
+        log.Add($"[AUTO LISTING — filenames only, not file reads]\n{ObservationLog.Preview(initialListing)}");
         transcript.Append($"[auto] glob **/*\n{initialListing}\n\n");
         messages.Add(new ChatMessage { Role = "user", Content = $"OBSERVATION (repository file listing, provided automatically before your first move):\n{initialListing}" });
 
@@ -102,8 +108,10 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
             messages.Add(new ChatMessage { Role = "assistant", Content = reply });
 
             var action = ParseAction(reply);
+            log.Add($"[ROUND {round + 1}] Parsed action: {(action is null ? "(none)" : action.Value.Raw)}");
             if (action is null)
             {
+                log.Add($"[MODEL REPLY — not an executed tool]\n{ObservationLog.Preview(reply, 1000)}");
                 // Real bug found via live testing: a model can produce a
                 // confident, well-formatted answer on round 0 using only the
                 // auto-injected file *listing* (names, no content) — e.g.
@@ -123,6 +131,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
                         ? "You haven't used a real ACTION yet. Your answer must be grounded in file content you actually looked at, not guessed from filenames. Issue exactly one ACTION line (grep/glob/read) before answering."
                         : "You've found file names via glob but haven't actually looked at any real code content yet. A filename alone tells you nothing about what's inside it. Issue a real grep or read on one of the files you found before answering.";
                     transcript.Append($"[system] {correction}\n\n");
+                    log.Add($"[CORRECTION] {correction}");
                     messages.Add(new ChatMessage { Role = "user", Content = correction });
                     continue;
                 }
@@ -130,10 +139,12 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
                 // No ACTION line — the model considers itself done exploring;
                 // its own reply text becomes part of the gathered context.
                 transcript.Append(reply).Append('\n');
+                stopReason = "Accepted a no-ACTION reply; exploration ended.";
                 break;
             }
 
             var observation = ExecuteAction(action.Value, touchedFiles, question);
+            log.Add($"[EXECUTED] {action.Value.Raw}\n[OBSERVATION]\n{ObservationLog.Preview(observation)}");
             if (action.Value.Verb == "grep" && !observation.StartsWith("No matches for", StringComparison.Ordinal))
                 hasSeenContent = true;
             else if (action.Value.Verb == "read" && IsRealReadContent(observation))
@@ -143,10 +154,12 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         }
 
         _lastSources = touchedFiles.ToList();
+        log.Add($"[STOP] {stopReason} Content observed={hasSeenContent}; reported sources={_lastSources.Count}. Glob matches do not establish that file contents were read.");
         return transcript.ToString();
     }
 
     public IReadOnlyList<string> GetRetrievedSources() => _lastSources;
+    public IReadOnlyList<string> GetExecutionLog() => _lastLog;
 
     private string BuildSystemPrompt() => $"""
         You are exploring a code repository named "{Path.GetFileName(_repositoryPath!.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}"

@@ -1002,6 +1002,17 @@ public partial class MainWindowViewModel : ObservableObject
                 report.AppendLine($"**{answer.MethodLabel}** — {answer.LatencyMs}ms, {answer.ContextTokens} tokens, files touched: {answer.SourcesDisplay}");
                 report.AppendLine();
                 report.AppendLine(answer.Answer);
+                if (answer.HasExecutionLog)
+                {
+                    report.AppendLine();
+                    report.AppendLine("#### Observation log");
+                    report.AppendLine();
+                    foreach (var entry in answer.ExecutionLog)
+                    {
+                        report.AppendLine("> " + entry.Replace("\r", string.Empty).Replace("\n", "\n> "));
+                        report.AppendLine();
+                    }
+                }
             }
         }
 

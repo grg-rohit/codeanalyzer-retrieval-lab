@@ -33,6 +33,7 @@ public sealed class GraphSymbolVectorRetrievalStrategy(string embeddingModel, Ht
 
     private string? _repositoryPath;
     private IReadOnlyList<string> _lastSources = [];
+    private IReadOnlyList<string> _lastLog = [];
 
     public string Name => "Vector (graph-symbol)";
 
@@ -66,11 +67,17 @@ public sealed class GraphSymbolVectorRetrievalStrategy(string embeddingModel, Ht
 
     public async Task<string> RetrieveContextAsync(string question, CancellationToken cancellationToken = default)
     {
+        _lastSources = [];
+        _lastLog = [];
         var queryVector = await _embeddingClient.EmbedOneAsync(question, cancellationToken);
         var topK = ComputeTopK(_vectorIndex.Count);
         var ranked = await _vectorIndex.SearchAsync(queryVector, topK, cancellationToken);
 
         _lastSources = ranked.Select(r => r.Chunk.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        _lastLog = new[] {
+            $"[SYMBOL VECTOR] Embedded question; backend={_vectorIndex.BackendName}; indexed chunks={_vectorIndex.Count}; requested top K={topK}; returned={ranked.Count}.",
+            "[SYMBOL VECTOR] Ranked symbol/manifest chunks below supplied content to synthesis. Distances are not confidence scores."
+        }.Concat(ObservationLog.Ranked(ranked)).ToList();
 
         return string.Join("\n\n", ranked.Select(r => r.Chunk.SymbolLabel is { } label
             ? $"{r.Chunk.FilePath} ({label}, lines {r.Chunk.StartLine}-{r.Chunk.EndLine}, distance {r.Distance:F3}):\n{r.Chunk.Text}"
@@ -78,6 +85,7 @@ public sealed class GraphSymbolVectorRetrievalStrategy(string embeddingModel, Ht
     }
 
     public IReadOnlyList<string> GetRetrievedSources() => _lastSources;
+    public IReadOnlyList<string> GetExecutionLog() => _lastLog;
 
     /// <summary>
     /// Real bug found via live testing against a large real repository

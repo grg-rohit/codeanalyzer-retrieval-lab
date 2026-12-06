@@ -11,6 +11,7 @@ using CodeAnalyzer.Research.Retrieval;
 using CodeAnalyzer.Research.Services.Providers;
 using CodeAnalyzer.Research.Models;
 
+ObservationChecks.Run().GetAwaiter().GetResult();
 var gate = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 var reported = new List<ExperimentResult>();
 var runner = new ExperimentRunner([new FakeStrategy("Graph", Task.FromResult("first context")), new FakeStrategy("Vector", gate.Task)], new FakeProvider(), "fixture");
@@ -19,6 +20,7 @@ Assert(!run.IsCompleted && reported.Count == 1 && reported[0].Answer == "complet
 gate.SetResult("second context");
 var finished = run.GetAwaiter().GetResult();
 Assert(finished.Count == 2 && reported.Select(r => r.Method).SequenceEqual(new[] { "Graph", "Vector" }), "Incremental results preserve sequential order without duplicates");
+Assert(finished.All(r => r.ExecutionLog.Any(x => x.StartsWith("[SYNTHESIS INPUT]"))), "All methods include synthesis observations");
 var failureGate = new TaskCompletionSource<string>();
 var partial = new List<ExperimentResult>();
 var failing = new ExperimentRunner([new FakeStrategy("Graph", Task.FromResult("context")), new FakeStrategy("Vector", failureGate.Task)], new FakeProvider(), "fixture")
@@ -34,7 +36,7 @@ foreach (var method in new[] { "Graph", "Vector", "Direct", "Vector+Graph (Agent
     turn.Answers.Add(new AnswerViewModel(new ResearchChatRepository(), "ui-check-only", method) {
         MethodLabel = method, RetrievedSources = ["app/main.py", "app/routes/auth.py"], ContextTokens = 180, LatencyMs = 1250,
         Answer = "## Overview\nThe application connects **routing**, persistence and authentication.\n\n1. Initialize the app.\n2. Register routes.\n\n```python\napp.include_router(auth.router)\n```",
-        ExecutionLog = [], FilePrecision = double.NaN, FileRecall = double.NaN, SymbolRecall = double.NaN
+        ExecutionLog = ["[TEST OBSERVATION] fixture result"], FilePrecision = double.NaN, FileRecall = double.NaN, SymbolRecall = double.NaN
     });
 Assert(turn.PrimaryAnswer == turn.Answers[0] && turn.SecondaryAnswer == turn.Answers[1], "Default comparison A/B");
 turn.PrimaryAnswer = turn.Answers[1];
@@ -65,6 +67,8 @@ vm.Chat.InputsLocked = false;
 vm.ActiveConfigurationKey = "different"; Assert(vm.HasPendingConfiguration && !vm.Chat.SendCommand.CanExecute(null), "Draft configuration blocks old runner");
 vm.ActiveConfigurationKey = null;
 vm.Chat.Turns.Add(turn); vm.Chat.SelectedTurn = turn;
+var report = (string)typeof(MainWindowViewModel).GetMethod("BuildMarkdownReport", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(vm, null)!;
+Assert(report.Contains("#### Observation log") && report.Contains("> [TEST OBSERVATION] fixture result"), "Markdown report includes observation logs");
 var window = new MainWindow(vm);
 // Native WebView2 requires a Windows desktop/STA message loop. Headless checks
 // cover the shell only; real Graphify navigation remains a desktop check.
