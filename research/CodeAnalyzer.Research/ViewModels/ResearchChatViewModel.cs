@@ -190,7 +190,6 @@ public partial class ResearchChatViewModel : ObservableObject
         _runner = null;
         IsIndexed = false;
         IndexingStats = null;
-        IsStatsVisible = false;
         IsCurrentChatStatsSelected = true;
         AggregateStats.Clear();
     }
@@ -208,6 +207,7 @@ public partial class ResearchChatViewModel : ObservableObject
     private async Task LoadTurnsAsync()
     {
         Turns.Clear();
+        SelectedTurn = null;
         if (SelectedSession is null)
             return;
 
@@ -215,15 +215,16 @@ public partial class ResearchChatViewModel : ObservableObject
         {
             var turnVm = new TurnViewModel { Question = saved.Question, IsLoading = false };
             foreach (var answer in saved.Answers)
-                turnVm.Answers.Add(ToAnswerViewModel(saved.QuestionId, answer));
+                turnVm.Answers.Add(ObserveAnswer(ToAnswerViewModel(saved.QuestionId, answer)));
             Turns.Add(turnVm);
+            SelectedTurn = turnVm;
         }
 
         if (IsStatsVisible)
             RefreshAggregateStats();
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageSessions))]
     private void NewChat()
     {
         if (_repositoryPath is null)
@@ -235,7 +236,8 @@ public partial class ResearchChatViewModel : ObservableObject
         SelectedSession = Sessions[0];
     }
 
-    private bool HasSelectedSession() => SelectedSession is not null;
+    private bool CanManageSessions() => !SessionActionsLocked;
+    private bool HasSelectedSession() => SelectedSession is not null && !SessionActionsLocked;
 
     [RelayCommand(CanExecute = nameof(HasSelectedSession))]
     private void Rename()
@@ -268,7 +270,7 @@ public partial class ResearchChatViewModel : ObservableObject
         SelectedSession = Sessions.FirstOrDefault();
     }
 
-    private bool CanSend() => IsIndexed && !IsSending && !string.IsNullOrWhiteSpace(NewMessageText);
+    private bool CanSend() => IsIndexed && !IsSending && !InputsLocked && !string.IsNullOrWhiteSpace(NewMessageText);
 
     [RelayCommand(CanExecute = nameof(CanSend))]
     private async Task SendAsync()
@@ -294,46 +296,71 @@ public partial class ResearchChatViewModel : ObservableObject
     /// "Load Benchmark" (auto-sent questions with ground truth). The
     /// question appears in Turns immediately (IsLoading true, Answers
     /// empty) rather than only once every method finishes, matching a
-    /// normal chat UI instead of the typed text just vanishing until the
-    /// whole multi-method round trip completes.
+    /// normal chat UI. Each method adds its complete answer while later
+    /// methods are still running; saving and scoring follow run completion.
     /// </summary>
-    public async Task RunTurnAsync(BenchmarkQuestion question)
+    public async Task<bool> RunTurnAsync(BenchmarkQuestion question)
     {
-        if (_runner is null || SelectedSession is null)
-            return;
+        if (_runner is null || SelectedSession is null || IsSending)
+            return false;
 
+        var sessionId = SelectedSession.Id;
         IsSending = true;
         var pendingTurn = new TurnViewModel { Question = question.Question };
         Turns.Add(pendingTurn);
+        SelectedTurn = pendingTurn;
+        var completed = new List<ExperimentResult>();
         try
         {
-            var results = await _runner.RunQuestionAsync(question);
-            if (results.Count == 0)
+            Exception? generationError = null;
+            try
+            {
+                await _runner.RunQuestionAsync(question, onMethodCompleted: result =>
+                {
+                    completed.Add(result);
+                    pendingTurn.Answers.Add(ObserveAnswer(ToAnswerViewModel(string.Empty, result, MethodLabelFor(result.Method, result.VectorBackend))));
+                    pendingTurn.ExecutionStatus = $"{completed.Count} method(s) complete. {result.Method} is ready; remaining methods are running.";
+                });
+            }
+            catch (Exception ex) { generationError = ex; }
+
+            if (completed.Count == 0)
             {
                 Turns.Remove(pendingTurn);
-                return;
+                SelectedTurn = Turns.LastOrDefault();
+                if (generationError is not null) StatusText = $"Couldn't get an answer: {generationError.Message}";
+                return false;
             }
 
             var expectedContextJson = question.ExpectedFiles.Count > 0 || question.ExpectedSymbols.Count > 0
                 ? System.Text.Json.JsonSerializer.Serialize(new { question.ExpectedFiles, question.ExpectedSymbols, question.Difficulty })
                 : null;
 
-            var questionId = _repository.AddTurn(SelectedSession.Id, question.Question, expectedContextJson, results);
+            var questionId = _repository.AddTurn(sessionId, question.Question, expectedContextJson, completed);
 
-            foreach (var result in results)
-                pendingTurn.Answers.Add(ToAnswerViewModel(questionId, result, MethodLabelFor(result.Method, result.VectorBackend)));
+            foreach (var answer in pendingTurn.Answers) answer.AttachToSavedQuestion(questionId);
             pendingTurn.IsLoading = false;
+            pendingTurn.ExecutionStatus = generationError is null
+                ? $"Completed {completed.Count} methods."
+                : $"Stopped after {completed.Count} completed methods.";
+            if (generationError is not null)
+                StatusText = $"A later method failed: {generationError.Message}. Completed answers were saved.";
 
             if (IsStatsVisible)
                 RefreshAggregateStats();
+            return generationError is null;
         }
         catch (Exception ex)
         {
-            // Nothing usable came back — remove the pending turn rather
-            // than leaving a permanently-loading card, and surface the
-            // error where the composer already shows it (dismissible).
-            Turns.Remove(pendingTurn);
-            StatusText = $"Couldn't get an answer: {ex.Message}";
+            if (completed.Count == 0)
+            {
+                Turns.Remove(pendingTurn);
+                SelectedTurn = Turns.LastOrDefault();
+            }
+            pendingTurn.IsLoading = false;
+            pendingTurn.ExecutionStatus = "Completed answers could not be saved.";
+            StatusText = $"Couldn't save the turn: {ex.Message}. Visible answers are not saved; scoring is unavailable.";
+            return false;
         }
         finally
         {
@@ -342,10 +369,16 @@ public partial class ResearchChatViewModel : ObservableObject
     }
 
     /// <summary>"Graph" / "Direct" show as-is; "Vector" gets its backend appended, since which vector index ran is itself part of the comparison.</summary>
+    private AnswerViewModel ObserveAnswer(AnswerViewModel answer)
+    {
+        answer.ScoreChanged += (_, _) => { if (IsStatsVisible) RefreshAggregateStats(); };
+        return answer;
+    }
+
     private static string MethodLabelFor(string method, string? vectorBackend) =>
         method == "Vector" ? $"Vector ({vectorBackend})" : method;
 
-    private AnswerViewModel ToAnswerViewModel(string questionId, ExperimentResult result, string methodLabel) => new(_repository, questionId, result.Method)
+    private AnswerViewModel ToAnswerViewModel(string questionId, ExperimentResult result, string methodLabel) => new(_repository, questionId, result.Method, result.Score)
     {
         MethodLabel = methodLabel,
         RetrievedSources = result.RetrievedSources,
@@ -355,16 +388,11 @@ public partial class ResearchChatViewModel : ObservableObject
         FilePrecision = result.FilePrecision,
         FileRecall = result.FileRecall,
         SymbolRecall = result.SymbolRecall,
-        Score = result.Score,
         ExecutionLog = result.ExecutionLog,
     };
 
-    // Setting Score here (when non-null) re-triggers AnswerViewModel's own
-    // persist-on-change logic, writing back a score that was just read from
-    // the same row — harmless (idempotent) but a real, known redundant
-    // write on every reopen of an already-scored session. Not worth a
-    // bypass mechanism for a research tool's minor inefficiency.
-    private AnswerViewModel ToAnswerViewModel(string questionId, SavedAnswer saved) => new(_repository, questionId, saved.Method)
+    // Hydration preserves zero versus null without writing scores back on reopen.
+    private AnswerViewModel ToAnswerViewModel(string questionId, SavedAnswer saved) => new(_repository, questionId, saved.Method, saved.Score)
     {
         MethodLabel = MethodLabelFor(saved.Method, saved.VectorBackend),
         RetrievedSources = saved.Sources,
@@ -374,7 +402,6 @@ public partial class ResearchChatViewModel : ObservableObject
         FilePrecision = saved.FilePrecision,
         FileRecall = saved.FileRecall,
         SymbolRecall = saved.SymbolRecall,
-        Score = saved.Score,
         ExecutionLog = saved.ExecutionLog,
     };
 }

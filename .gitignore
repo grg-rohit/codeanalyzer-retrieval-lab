@@ -42,5 +42,6 @@ Thumbs.db
 # ── Build / misc ───────────────────────────────────────────────────────────
 dist/
 build/
+artifacts/
 *.log
 /docs/figures

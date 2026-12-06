@@ -1,0 +1,28 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels" xmlns:persistence="clr-namespace:CodeAnalyzer.Research.Persistence" x:Class="CodeAnalyzer.Research.Views.Controls.NavigationSidebar" x:DataType="vm:MainWindowViewModel">
+ <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" Background="{DynamicResource PanelBackground}" Margin="8">
+  <Grid ColumnDefinitions="Auto,*" Margin="0,8,0,16"><Button Classes="icon" Content="{LucideIconContent Menu}" Command="{Binding ToggleSidebarCommand}" ToolTip.Tip="Expand or collapse navigation" AutomationProperties.Name="Toggle navigation"/><TextBlock Grid.Column="1" Text="CodeAnalyzer" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Center" Margin="8,0" IsVisible="{Binding IsSidebarExpanded}"/></Grid>
+  <Button Grid.Row="1" Command="{Binding SelectRepositoryCommand}" Classes="nav" ToolTip.Tip="Select repository" AutomationProperties.Name="Select repository">
+   <StackPanel Orientation="Horizontal" Spacing="10"><LucideIcon Kind="Folder" Size="18"/><TextBlock Text="{Binding RepositoryName}" MaxWidth="170" TextTrimming="CharacterEllipsis" IsVisible="{Binding IsSidebarExpanded}"/></StackPanel>
+  </Button>
+  <StackPanel Grid.Row="2" Spacing="4" Margin="0,16">
+   <Button Classes="nav" Classes.active="{Binding IsResearchPage}" Command="{Binding NavigateCommand}" CommandParameter="Research" ToolTip.Tip="Research workspace"><StackPanel Orientation="Horizontal" Spacing="10"><LucideIcon Kind="Menu" Size="18"/><TextBlock Text="Compare answers" IsVisible="{Binding IsSidebarExpanded}"/></StackPanel></Button>
+   <Button Classes="nav" Classes.active="{Binding IsRepositoryPage}" Command="{Binding NavigateCommand}" CommandParameter="Repository" ToolTip.Tip="Repository"><StackPanel Orientation="Horizontal" Spacing="10"><LucideIcon Kind="Folder" Size="18"/><TextBlock Text="Repository" IsVisible="{Binding IsSidebarExpanded}"/></StackPanel></Button>
+   <Button Classes="nav" Classes.active="{Binding IsGraphPage}" Command="{Binding NavigateCommand}" CommandParameter="Graph" ToolTip.Tip="Graph explorer"><StackPanel Orientation="Horizontal" Spacing="10"><LucideIcon Kind="GitBranch" Size="18"/><TextBlock Text="Graph explorer" IsVisible="{Binding IsSidebarExpanded}"/></StackPanel></Button>
+   <Button Classes="nav" Classes.active="{Binding IsStatisticsPage}" Command="{Binding NavigateCommand}" CommandParameter="Statistics" ToolTip.Tip="Statistics"><StackPanel Orientation="Horizontal" Spacing="10"><LucideIcon Kind="ChartColumn" Size="18"/><TextBlock Text="Statistics" IsVisible="{Binding IsSidebarExpanded}"/></StackPanel></Button>
+   <Button Classes="nav" Classes.active="{Binding IsBenchmarksPage}" Command="{Binding NavigateCommand}" CommandParameter="Benchmarks" ToolTip.Tip="Benchmarks"><StackPanel Orientation="Horizontal" Spacing="10"><LucideIcon Kind="FlaskConical" Size="18"/><TextBlock Text="Benchmarks" IsVisible="{Binding IsSidebarExpanded}"/></StackPanel></Button>
+  </StackPanel>
+  <Grid Grid.Row="3" RowDefinitions="Auto,Auto,*,Auto" IsVisible="{Binding IsSidebarExpanded}">
+    <Grid ColumnDefinitions="*,Auto"><TextBlock Text="SESSIONS" Classes="secondary" VerticalAlignment="Center"/><Button Grid.Column="1" Content="{LucideIconContent Plus}" Command="{Binding Chat.NewChatCommand}" Classes="icon" AutomationProperties.Name="New session" ToolTip.Tip="New session"/></Grid>
+    <TextBox Grid.Row="1" Text="{Binding SessionSearchText}" PlaceholderText="Search loaded sessions" Margin="0,8" AutomationProperties.Name="Search sessions"/>
+    <ListBox Grid.Row="2" ItemsSource="{Binding FilteredSessions}" SelectedItem="{Binding SessionListSelection}" IsEnabled="{Binding CanConfigure}">
+      <ListBox.ItemTemplate><DataTemplate x:DataType="persistence:ChatSessionSummary"><StackPanel Spacing="4"><TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Repository}" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Repository}"/></StackPanel></DataTemplate></ListBox.ItemTemplate>
+    </ListBox>
+    <StackPanel Grid.Row="3" Spacing="6" IsEnabled="{Binding CanConfigure}"><TextBox Text="{Binding Chat.RenameText}" AutomationProperties.Name="Session name" PlaceholderText="Session name"/><Grid ColumnDefinitions="*,*" ColumnSpacing="8"><Button Content="Rename" Command="{Binding Chat.RenameCommand}"/><Button Grid.Column="1" Content="Delete" Command="{Binding DeleteSessionCommand}"/></Grid></StackPanel>
+  </Grid>
+  <StackPanel Grid.Row="4" Spacing="8" Margin="0,16,0,8">
+   <TextBlock Text="{Binding ActiveConfigurationDisplay}" Classes="secondary" IsVisible="{Binding IsSidebarExpanded}" MaxHeight="80"/>
+   <Button Classes="nav" Classes.active="{Binding IsSettingsPage}" Command="{Binding NavigateCommand}" CommandParameter="Settings" ToolTip.Tip="Settings and dependencies"><StackPanel Orientation="Horizontal" Spacing="10"><LucideIcon Kind="Settings" Size="18"/><TextBlock Text="Settings" IsVisible="{Binding IsSidebarExpanded}"/></StackPanel></Button>
+   <TextBlock Text="{Binding DependencySummary}" Classes="secondary" IsVisible="{Binding IsSidebarExpanded}"/>
+  </StackPanel>
+ </Grid>
+</UserControl>

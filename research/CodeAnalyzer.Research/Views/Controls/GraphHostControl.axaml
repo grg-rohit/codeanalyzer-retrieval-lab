@@ -1,0 +1,11 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels" xmlns:web="clr-namespace:Avalonia.Controls;assembly=Avalonia.Controls.WebView" x:Class="CodeAnalyzer.Research.Views.Controls.GraphHostControl" x:DataType="vm:MainWindowViewModel">
+  <Grid RowDefinitions="Auto,Auto,*,Auto" Background="{DynamicResource PanelBackground}">
+    <Grid ColumnDefinitions="*,Auto" Margin="16"><TextBlock Text="Graph explorer" FontSize="18" FontWeight="SemiBold"/><Button Grid.Column="1" Content="{LucideIconContent X}" Classes="icon" Command="{Binding CloseGraphCommand}" ToolTip.Tip="Close graph view" AutomationProperties.Name="Close graph view"/></Grid>
+    <TextBlock Grid.Row="1" Margin="16,0,16,12" Text="{Binding Chat.IndexingStats.GraphNodes, StringFormat='Nodes: {0}'}" Classes="secondary"/>
+    <Grid Grid.Row="2">
+      <TextBlock Text="No graph available" IsVisible="{Binding !IsGraphVisible}" HorizontalAlignment="Center" VerticalAlignment="Center" Classes="secondary"/>
+      <web:NativeWebView Source="{Binding GraphSource}" IsVisible="{Binding IsGraphVisible}"/>
+    </Grid>
+    <Button Grid.Row="3" Content="Open Graphify" Command="{Binding OpenGraphifyCommand}" Margin="16"/>
+  </Grid>
+</UserControl>

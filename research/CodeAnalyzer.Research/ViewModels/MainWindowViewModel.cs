@@ -29,13 +29,17 @@ public partial class MainWindowViewModel : ObservableObject
     private IVectorIndex? _currentVectorIndex;
     private string? _currentVectorIndexEmbeddingModel; // which EmbeddingModel _currentVectorIndex was built for — a same-session retry only reuses it when this still matches
 
-    public MainWindowViewModel(IFilePickerService filePicker)
+    public MainWindowViewModel(IFilePickerService filePicker, bool initialize = true)
     {
         _filePicker = filePicker;
         Chat = new ResearchChatViewModel();
+        InitializeWorkbench();
         Chat.PropertyChanged += OnChatPropertyChanged;
-        _ = LoadAnswerProviderStateAsync();
-        _ = InitializeAsync();
+        if (initialize)
+        {
+            _ = LoadAnswerProviderStateAsync();
+            _ = InitializeAsync();
+        }
     }
 
     public ResearchChatViewModel Chat { get; }
@@ -273,7 +277,7 @@ public partial class MainWindowViewModel : ObservableObject
         }
     }
 
-    private bool CanInstallAnswerModel() => IsOllamaAnswerSelected && !IsAnswerModelInstalled && !IsInstallingAnswerModel;
+    private bool CanInstallAnswerModel() => IsOllamaAnswerSelected && !IsAnswerModelInstalled && !IsOperationBusy;
 
     [RelayCommand(CanExecute = nameof(CanInstallAnswerModel))]
     private async Task InstallAnswerModelAsync()
@@ -371,7 +375,10 @@ public partial class MainWindowViewModel : ObservableObject
         AnswerModel = DefaultModelFor(AnswerProviderName);
 
         var credentialKey = AnswerCredentialKey;
-        AnswerApiKey = credentialKey is null ? string.Empty : await _credentialStore.GetAsync(credentialKey) ?? string.Empty;
+        var providerName = AnswerProviderName;
+        var apiKey = credentialKey is null ? string.Empty : await _credentialStore.GetAsync(credentialKey) ?? string.Empty;
+        if (providerName != AnswerProviderName) return;
+        AnswerApiKey = apiKey;
 
         // AnswerModel's own OnChanged only fires when the text actually
         // changes — switching back to a provider whose model name didn't
@@ -556,11 +563,11 @@ public partial class MainWindowViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanConfigure))]
     private async Task SelectRepositoryAsync()
     {
         var path = await _filePicker.PickFolderAsync("Select a repository folder to evaluate");
-        if (path is null)
+        if (path is null || !CanConfigure)
             return;
 
         if (!Directory.Exists(path))
@@ -580,7 +587,7 @@ public partial class MainWindowViewModel : ObservableObject
         Chat.LoadForRepository(path);
     }
 
-    private bool CanIndexRepository() => !IsIndexing && RepositoryPath is not null;
+    private bool CanIndexRepository() => !IsOperationBusy && RepositoryPath is not null;
 
     [RelayCommand(CanExecute = nameof(CanIndexRepository))]
     private async Task IndexRepositoryAsync()
@@ -588,14 +595,8 @@ public partial class MainWindowViewModel : ObservableObject
         if (RepositoryPath is null)
             return;
 
-        await CheckDependenciesAsync();
-        if (!_dependenciesReady)
-        {
-            IndexStatusText = "Complete dependency setup, then retry indexing.";
-            return;
-        }
-
         IsIndexing = true;
+        Chat.IsIndexed = false;
         ProgressLog = string.Empty;
         IndexStatusText = "Indexing...";
         _indexingCts?.Dispose();
@@ -604,6 +605,13 @@ public partial class MainWindowViewModel : ObservableObject
 
         try
         {
+            await CheckDependenciesAsync();
+            if (!_dependenciesReady)
+            {
+                IndexStatusText = "Complete dependency setup, then retry indexing.";
+                SelectedPage = "Settings";
+                return;
+            }
             var credentialKey = AnswerCredentialKey;
             if (credentialKey is not null && !string.IsNullOrWhiteSpace(AnswerApiKey))
                 await _credentialStore.SaveAsync(credentialKey, AnswerApiKey);
@@ -691,6 +699,9 @@ public partial class MainWindowViewModel : ObservableObject
             WriteVectorCacheManifestIfApplicable(vectorIndex);
 
             Chat.SetActiveRunner(runner);
+            ActiveConfigurationKey = ConfigurationKey;
+            ActiveConfiguration = $"{AnswerProviderName} / {AnswerModel} | embeddings: {EmbeddingModel} | Vector: {vectorIndex.BackendName}";
+            LastIndexCompletedAt = DateTimeOffset.Now;
             Chat.SetIndexingStats(stats);
             IndexStatusText = $"Indexed (updated {DateTime.Now:g}). Graph via graphify, Vector via {vectorIndex.BackendName}.";
 
@@ -745,6 +756,15 @@ public partial class MainWindowViewModel : ObservableObject
         if (RepositoryPath is null)
             return;
 
+        var path = RepositoryPath;
+        var configuration = ConfigurationKey;
+        if (ConfirmAsync is null || !await ConfirmAsync("Fresh index?",
+            $"Remove generated artifacts in {Path.Combine(path, "graphify-out")} and the selected persistent vector cache, then rebuild? Saved research sessions and scores are retained.")
+            || IsOperationBusy || RepositoryPath != path || ConfigurationKey != configuration) return;
+        await CheckDependenciesAsync();
+        if (!_dependenciesReady) { SelectedPage = "Settings"; return; }
+        if (IsOperationBusy || RepositoryPath != path || ConfigurationKey != configuration) return;
+
         // Must dispose before deleting — the previous run's vectorIndex
         // (if any) still holds the cache file open otherwise, and deleting
         // an open SQLite file fails with a real IOException (found via a
@@ -765,7 +785,7 @@ public partial class MainWindowViewModel : ObservableObject
         await IndexRepositoryAsync();
     }
 
-    private bool CanLoadBenchmark() => !IsIndexing && RepositoryPath is not null;
+    private bool CanLoadBenchmark() => !IsOperationBusy && !HasPendingConfiguration && Chat.IsIndexed && RepositoryPath is not null;
 
     [RelayCommand]
     private async Task GenerateSampleBenchmarkAsync()
@@ -852,7 +872,7 @@ public partial class MainWindowViewModel : ObservableObject
     private async Task LoadBenchmarkAsync()
     {
         var path = await _filePicker.PickFileAsync("Select a benchmark questions JSON file", "json");
-        if (path is null)
+        if (path is null || !CanLoadBenchmark())
             return;
 
         List<BenchmarkQuestion> questions;
@@ -879,8 +899,22 @@ public partial class MainWindowViewModel : ObservableObject
         }
 
         Chat.NewChatCommand.Execute(null);
-        foreach (var question in questions)
-            await Chat.RunTurnAsync(question);
+        BenchmarkFileName = Path.GetFileName(path);
+        BenchmarkTotal = questions.Count;
+        BenchmarkCompleted = BenchmarkFailed = 0;
+        IsBenchmarkRunning = true;
+        SelectedPage = "Benchmarks";
+        try
+        {
+            for (var i = 0; i < questions.Count; i++)
+            {
+                BenchmarkStatus = $"Question {i + 1} of {questions.Count}: {questions[i].Question}";
+                if (await Chat.RunTurnAsync(questions[i])) BenchmarkCompleted++;
+                else BenchmarkFailed++;
+            }
+            BenchmarkStatus = $"Finished: {BenchmarkCompleted} completed, {BenchmarkFailed} failed.";
+        }
+        finally { IsBenchmarkRunning = false; }
     }
 
     /// <summary>

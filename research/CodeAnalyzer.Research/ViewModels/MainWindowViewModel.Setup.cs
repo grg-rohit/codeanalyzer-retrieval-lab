@@ -42,7 +42,8 @@ public partial class MainWindowViewModel
             { ollamaReady = false; }
             OllamaSetupStatus = ollamaReady ? "Ollama: running" : "Ollama: install or start the application";
             _dependenciesReady = graph.Success && ollamaReady;
-            if (!_dependenciesReady) IsDependencySetupVisible = true;
+            if (!_dependenciesReady) { IsDependencySetupVisible = true; SelectedPage = "Settings"; }
+            OnPropertyChanged(nameof(DependencySummary));
             if (_dependenciesReady) await CheckAnswerModelInstalledAsync();
         }
         finally { IsCheckingDependencies = false; }

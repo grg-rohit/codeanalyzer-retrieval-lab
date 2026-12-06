@@ -1,0 +1,21 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels" xmlns:persistence="clr-namespace:CodeAnalyzer.Research.Persistence" x:Class="CodeAnalyzer.Research.Views.Pages.RepositoryPage" x:DataType="vm:MainWindowViewModel">
+<ScrollViewer><StackPanel Margin="24" Spacing="16">
+<TextBlock Text="Repository" Classes="pageTitle"/><TextBlock Text="{Binding RepositoryName}" FontSize="20" FontWeight="SemiBold"/>
+<SelectableTextBlock Text="{Binding RepositoryPathDisplay}"/>
+<Button Content="Select folder" Command="{Binding SelectRepositoryCommand}" HorizontalAlignment="Left"/>
+<TextBlock Text="{Binding IndexStatusText}" TextWrapping="Wrap" FontWeight="SemiBold"/>
+<TextBlock Text="{Binding LastIndexedDisplay}" Classes="secondary"/>
+<WrapPanel><Button Content="Continue Index" Classes="primary" Command="{Binding IndexRepositoryCommand}" Margin="0,0,8,8"/>
+<Button Content="Fresh Index" Command="{Binding RebuildIndexCommand}" Margin="0,0,8,8"/>
+<Button Content="Cancel indexing" Command="{Binding CancelIndexingCommand}" Margin="0,0,8,8"/>
+<Button Content="Open Graphify" Command="{Binding OpenGraphifyCommand}" Margin="0,0,8,8"/></WrapPanel>
+<ProgressBar IsIndeterminate="True" IsVisible="{Binding IsIndexing}"/>
+<Expander Header="Index activity" IsExpanded="True"><TextBox Text="{Binding ProgressLog}" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" FontFamily="Consolas" Height="260"/></Expander>
+<TextBlock Text="Current preparation" Classes="sectionTitle"/>
+<TextBlock Text="{Binding Chat.IndexingStats.GraphNodes, StringFormat='Graph nodes: {0}'}"/><TextBlock Text="{Binding Chat.IndexingStats.GraphEdges, StringFormat='Edges: {0}'}"/>
+<TextBlock Text="{Binding Chat.IndexingStats.GraphCommunities, StringFormat='Communities: {0}'}"/>
+<TextBlock Text="{Binding Chat.IndexingStats.VectorChunks, StringFormat='Vector chunks: {0}'}"/>
+<TextBlock Text="{Binding Chat.IndexingStats.VectorBackend, StringFormat='Baseline backend: {0}'}"/>
+<TextBlock Text="{Binding Chat.IndexingStats.GraphSymbolChunks, StringFormat='Graph-symbol chunks: {0}'}"/>
+</StackPanel></ScrollViewer>
+</UserControl>

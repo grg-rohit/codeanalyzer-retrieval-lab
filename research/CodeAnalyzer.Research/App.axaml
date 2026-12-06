@@ -1,10 +1,20 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:p="clr-namespace:CodeAnalyzer.Research.Presentation"
              x:Class="CodeAnalyzer.Research.App"
              RequestedThemeVariant="Dark">
              <!-- Matches the product app's own default look for this tool's dark-styled UI. -->
 
+    <Application.Resources>
+        <ResourceDictionary>
+            <p:MetricValueConverter x:Key="MetricValue" />
+            <p:MethodBrushConverter x:Key="MethodBrush" />
+            <ResourceDictionary.MergedDictionaries>
+            <ResourceInclude Source="/Styles/ResearchTheme.axaml" />
+        </ResourceDictionary.MergedDictionaries></ResourceDictionary>
+    </Application.Resources>
     <Application.Styles>
         <FluentTheme />
+        <StyleInclude Source="/Styles/ResearchControls.axaml" />
     </Application.Styles>
 </Application>

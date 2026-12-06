@@ -1,0 +1,17 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels" xmlns:persistence="clr-namespace:CodeAnalyzer.Research.Persistence" x:Class="CodeAnalyzer.Research.Views.Pages.BenchmarksPage" x:DataType="vm:MainWindowViewModel">
+<ScrollViewer><StackPanel Margin="24" Spacing="16">
+<TextBlock Text="Benchmarks" Classes="pageTitle"/>
+<WrapPanel><Button Content="Load benchmark" Command="{Binding LoadBenchmarkCommand}" Classes="primary" Margin="0,0,8,8"/>
+<Button Content="Generate sample JSON" Command="{Binding GenerateSampleBenchmarkCommand}" Margin="0,0,8,8"/>
+<Button Content="Export report" Command="{Binding ExportReportCommand}" Margin="0,0,8,8"/></WrapPanel>
+<TextBlock Text="{Binding BenchmarkFileName}" FontSize="18" FontWeight="SemiBold"/>
+<TextBlock Text="{Binding BenchmarkStatus}" TextWrapping="Wrap"/>
+<ProgressBar Minimum="0" Maximum="{Binding BenchmarkTotal}" Value="{Binding BenchmarkProcessed}"/>
+<TextBlock Text="JSON array fields: repository, question, expectedFiles, expectedSymbols, difficulty. Difficulty examples: easy, medium, hard, architecture, dependency, flow, security, database." Classes="secondary"/>
+<TextBlock Text="{Binding BenchmarkTotal, StringFormat='Questions: {0}'}"/>
+<TextBlock Text="{Binding BenchmarkCompleted, StringFormat='Completed: {0}'}"/>
+<TextBlock Text="{Binding BenchmarkFailed, StringFormat='Failed: {0}'}" Foreground="{DynamicResource DirectAccent}"/>
+<TextBlock Text="{Binding ConfigurationNotice}" Classes="secondary"/>
+<TextBlock Text="{Binding IndexStatusText}" Classes="secondary"/>
+</StackPanel></ScrollViewer>
+</UserControl>

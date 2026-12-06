@@ -8,6 +8,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Markdig" Version="1.6.0" />
+    <PackageReference Include="Lucide.Avalonia" Version="0.2.30" />
     <!--
       A real Avalonia UI, matching the product app's visual style and MVVM
       pattern (CommunityToolkit.Mvvm) per the user's request — but still no

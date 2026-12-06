@@ -67,7 +67,8 @@ public sealed class ExperimentRunner(
 
     /// <summary>One question through every strategy — the unit both a typed chat message and one benchmark-file question run through.</summary>
     public async Task<List<ExperimentResult>> RunQuestionAsync(
-        BenchmarkQuestion question, IProgress<string>? progress = null, CancellationToken cancellationToken = default)
+        BenchmarkQuestion question, IProgress<string>? progress = null, CancellationToken cancellationToken = default,
+        Action<ExperimentResult>? onMethodCompleted = null)
     {
         var results = new List<ExperimentResult>();
 
@@ -100,6 +101,9 @@ public sealed class ExperimentRunner(
                 VectorBackend = strategy is VectorRetrievalStrategy vectorStrategy ? vectorStrategy.VectorBackendName : null,
                 ExecutionLog = strategy.GetExecutionLog(),
             });
+            // Notify before starting the next method; retain sequential timing and
+            // let callers show a complete answer without awaiting the full turn.
+            onMethodCompleted?.Invoke(results[^1]);
         }
 
         return results;

@@ -1,6 +1,6 @@
 # CodeAnalyzer Research Architecture
 
-Current implementation on `research_v3`, reviewed 5 December 2026.
+Current implementation on `research_v3`, reviewed 6 December 2026.
 Product application: [architecture.md](architecture.md).
 
 ## Scope and Isolation
@@ -19,7 +19,10 @@ questions, benchmark loading, manual scoring, statistics, and report export.
 
 | Component | Responsibility |
 |---|---|
-| `Views/MainWindow*` | Setup sidebar, graph WebView, sessions, comparison cards, stats |
+| `Views/MainWindow*` | Native shell, page composition, graph placement and owned confirmations |
+| `Views/Pages/`, `Views/Controls/` | Research comparison, repository, settings, analytics, benchmark and graph views |
+| `MainWindowViewModel.Workbench.cs` | Navigation, session filtering, active/draft configuration and busy guards |
+| `Styles/`, `Presentation/` | Shared visual tokens, focus styles, metric formatting |
 | `MainWindowViewModel.cs` | Repository/model/backend selection, index lifecycle, benchmark/export |
 | `MainWindowViewModel.Setup.cs` | Dependency checks and installation actions |
 | `ResearchChatViewModel` | Global sessions, turn lifecycle, runner, scoring and aggregate views |
@@ -31,6 +34,36 @@ questions, benchmark loading, manual scoring, statistics, and report export.
 | `Persistence/` | Research database, session/results repository, vector cache |
 
 ## Startup and Dependency Repair
+
+The desktop shell has a collapsible navigation rail and dedicated Research,
+Repository, Graph, Statistics, Benchmarks and Settings destinations. Setup repair
+opens Settings automatically. Repository actions retain Continue/Fresh/Cancel;
+Fresh Index and session deletion now use owned confirmation dialogs.
+
+Research presents a selected question, A–E summaries and Single/Compare 2/All
+results views. These only select visible results; every configured retrieval
+method still runs. Two answers stack at narrower widths. Sources, diagnostics
+and execution logs expand beneath selectable Markdown answers. Markdig parses
+Markdown into native selectable controls; Lucide supplies icons. Code can be
+copied, while HTML and remote images are not executed.
+
+One NativeWebView is retained across inspector/explorer placement. Graphify's
+own HTML supplies search, community controls and graph interactions. Inspector
+visibility adapts to available width without changing the selected repository.
+
+Statistics retains Current Chat/Repository scope and adds numerical latency/
+context bars. Missing metrics display N/A. Benchmarks exposes current question,
+completed/failed counts and processed progress, alongside existing JSON loading,
+sample generation and Markdown export.
+
+Active runner configuration is displayed separately from editable settings.
+Changes require Continue Index before another send. Busy guards prevent UI
+session/configuration changes during preparation, benchmark execution or answering.
+Saved score hydration preserves zero versus null without a database update.
+
+See [redesign verification](ui-redesign/IMPLEMENTATION-STATUS.md) for actual checks
+and remaining native desktop validation. The isolated headless UI harness does
+not verify the native WebView, real providers or persisted-session behavior.
 
 Startup checks `graphify --version` and Ollama's local `/api/tags` endpoint.
 The dependency panel opens when either tool is unavailable and can always be
@@ -70,13 +103,20 @@ Typed or benchmark question
     -> strategy C: retrieve -> diagnostics -> final answer
     -> strategy D: retrieve -> diagnostics -> final answer
     -> strategy E: retrieve -> diagnostics -> final answer
-    -> persist completed turn and display its answer cards
+    -> show each answer as its method completes
+    -> persist completed answers when the run finishes or a later method fails
 ```
 
 `ExperimentRunner` awaits each strategy in order; methods do not run concurrently.
-The UI inserts a loading turn immediately. Answers are added and persisted after
-the runner returns the complete result list, not streamed one method at a time.
-A failure can prevent that turn's completed results from being saved.
+The UI inserts a loading turn immediately. The runner invokes a completion
+callback after each method's final answer, before starting the next method.
+Completed answer cards appear immediately while the loading status remains for
+the rest of the run. This is per-method delivery, not token streaming or parallel
+execution. At completion the available answers are persisted together. If a later
+method fails, earlier completed answers remain visible and are saved as a partial
+turn; the benchmark question is still counted as failed. Scoring is disabled until
+the answer has been attached to its saved question. A database failure leaves the
+visible answers marked unsaved and scoring disabled.
 
 The selected answer provider/model and final prompt template are common to all
 methods within a runner. Direct and Hybrid additionally call that model during

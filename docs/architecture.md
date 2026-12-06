@@ -27,6 +27,10 @@ The isolated research application is a separate executable and has no
 `ProjectReference` to the product. Its five retrieval strategies are not part of
 the normal product chat pipeline.
 
+The research application's redesigned workbench, comparison views and verification
+status are documented in [research-architecture.md](research-architecture.md).
+The research UI redesign does not change this product application's views.
+
 ## Startup and Dependency Setup
 
 1. Open the local database, apply migrations, and purge expired archived chats.

@@ -1,110 +1,60 @@
+using System.Threading.Tasks;
+using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Input.Platform;
 using CodeAnalyzer.Research.Services;
 using CodeAnalyzer.Research.ViewModels;
-
 namespace CodeAnalyzer.Research.Views;
-
 public partial class MainWindow : Window
 {
-    private bool _isGraphPaneVisible = true;
     private bool _closingForReal;
-    private GridLength _lastGraphColumnWidth = new(1.1, GridUnitType.Star);
-    private GridLength _lastGraphSplitterColumnWidth = new(5);
-    private GridLength _lastChatColumnWidthBeforeGraphHidden = new(2, GridUnitType.Star);
-
-    public MainWindow()
+    private bool _closing;
+    private double _inspectorWidth = 350;
+    private bool _inspectorWasVisible;
+    private readonly MainWindowViewModel _viewModel;
+    public MainWindow() : this(null) { }
+    public MainWindow(MainWindowViewModel? viewModel)
     {
         InitializeComponent();
-
-        // Real AvaloniaFilePickerService bound to this window, same pattern
-        // as the product app's own MainWindow — constructing it here (not
-        // in App.axaml.cs) means it always has a live TopLevel to resolve
-        // against, never the null-returning design-time stub.
-        var filePicker = new AvaloniaFilePickerService(() => this);
-        DataContext = new MainWindowViewModel(filePicker);
-
+        _viewModel = viewModel ?? new MainWindowViewModel(new AvaloniaFilePickerService(() => this));
+        _viewModel.ConfirmAsync = ConfirmAsync;
+        DataContext = _viewModel;
+        _viewModel.PropertyChanged += (_, e) => {
+            if (e.PropertyName is nameof(_viewModel.IsSidebarExpanded) or nameof(_viewModel.IsInspectorOpen) or nameof(_viewModel.SelectedPage)) UpdateLayoutColumns();
+        };
+        Opened += (_, _) => { if (Bounds.Width < 1500) _viewModel.IsInspectorOpen = false; UpdateLayoutColumns(); };
         Closing += OnClosing;
+        SizeChanged += (_, _) => UpdateLayoutColumns();
     }
-
-    /// <summary>
-    /// Unloads any loaded Ollama model(s) before the app actually exits, so
-    /// a model doesn't keep sitting in memory after the window closes. The
-    /// default ShutdownMode (OnMainWindowClose) can tear the process down
-    /// before an un-awaited HTTP call finishes, so this cancels the first
-    /// Closing, awaits the unload, then closes for real — verified against
-    /// the real Avalonia API that WindowClosingEventArgs.Cancel supports
-    /// exactly this pattern.
-    /// </summary>
+    private void UpdateLayoutColumns()
+    {
+        if (_inspectorWasVisible && RootGrid.ColumnDefinitions[3].Width.Value > 0)
+            _inspectorWidth = System.Math.Clamp(RootGrid.ColumnDefinitions[3].Width.Value, 280, 500);
+        RootGrid.ColumnDefinitions[0].Width = new GridLength(_viewModel.IsSidebarExpanded ? 240 : 64);
+        var full = _viewModel.IsGraphPage;
+        var hasRoom = Bounds.Width - RootGrid.ColumnDefinitions[0].Width.Value - _inspectorWidth >= 700;
+        var visible = full || (_viewModel.IsInspectorOpen && _viewModel.IsResearchPage && hasRoom);
+        Workspace.IsVisible = !full; GraphHost.IsVisible = visible; GraphSplitter.IsVisible = visible && !full;
+        Grid.SetColumn(GraphHost, full ? 1 : 3); Grid.SetColumnSpan(GraphHost, full ? 3 : 1);
+        RootGrid.ColumnDefinitions[2].Width = new GridLength(visible && !full ? 5 : 0);
+        RootGrid.ColumnDefinitions[3].Width = new GridLength(visible && !full ? _inspectorWidth : 0);
+        _inspectorWasVisible = visible && !full;
+    }
+    private async Task<bool> ConfirmAsync(string title, string message)
+    {
+        var dialog = new Window { Title = title, Width = 500, SizeToContent = SizeToContent.Height, CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var cancel = new Button { Content = "Cancel" }; var proceed = new Button { Content = "Confirm" };
+        cancel.Click += (_, _) => dialog.Close(false); proceed.Click += (_, _) => dialog.Close(true);
+        var buttons = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 12, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right };
+        buttons.Children.Add(cancel); buttons.Children.Add(proceed);
+        var body = new StackPanel { Margin = new Thickness(24), Spacing = 20 };
+        body.Children.Add(new TextBlock { Text = message, TextWrapping = Avalonia.Media.TextWrapping.Wrap }); body.Children.Add(buttons);
+        dialog.Content = body; dialog.Opened += (_, _) => cancel.Focus();
+        return await dialog.ShowDialog<bool>(this);
+    }
     private async void OnClosing(object? sender, WindowClosingEventArgs e)
     {
-        if (_closingForReal)
-            return;
-
-        e.Cancel = true;
-        await ((MainWindowViewModel)DataContext!).UnloadModelsOnExitAsync();
-        _closingForReal = true;
-        Close();
-    }
-
-    /// <summary>
-    /// Ported from the product app's own OnToggleGraphPane (same column-
-    /// manipulation approach — ColumnDefinition elements don't participate
-    /// in Avalonia's XAML name scope, so the Grid itself needs x:Name and
-    /// columns are addressed by index): hides the graph pane entirely and
-    /// lets chat expand to fill the freed space, or restores both to
-    /// whatever they were sized to before, including anything the user
-    /// dragged via a splitter.
-    /// </summary>
-    private void OnToggleGraphPane(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
-    {
-        var graphColumn = RootGrid.ColumnDefinitions[2];
-        var graphSplitterColumn = RootGrid.ColumnDefinitions[3];
-        var chatColumn = RootGrid.ColumnDefinitions[4];
-
-        if (_isGraphPaneVisible)
-        {
-            _lastGraphColumnWidth = graphColumn.Width;
-            _lastGraphSplitterColumnWidth = graphSplitterColumn.Width;
-            _lastChatColumnWidthBeforeGraphHidden = chatColumn.Width;
-
-            graphColumn.MinWidth = 0;
-            graphColumn.Width = new GridLength(0);
-            graphSplitterColumn.Width = new GridLength(0);
-            chatColumn.MinWidth = 0;
-            chatColumn.Width = new GridLength(1, GridUnitType.Star);
-
-            GraphSplitter.IsVisible = false;
-            ToggleGraphButton.Content = "⛶ Show Graph";
-            ToolTip.SetTip(ToggleGraphButton, "Show the graph pane again");
-        }
-        else
-        {
-            graphColumn.Width = _lastGraphColumnWidth;
-            graphColumn.MinWidth = 200;
-            graphSplitterColumn.Width = _lastGraphSplitterColumnWidth;
-            chatColumn.Width = _lastChatColumnWidthBeforeGraphHidden;
-            chatColumn.MinWidth = 560;
-
-            GraphSplitter.IsVisible = true;
-            ToggleGraphButton.Content = "⛶ Hide Graph";
-            ToolTip.SetTip(ToggleGraphButton, "Hide the graph pane and expand chat");
-        }
-
-        _isGraphPaneVisible = !_isGraphPaneVisible;
-    }
-
-    /// <summary>Copies one answer card's full text — added so answers can be pasted elsewhere to compare side by side outside the app.</summary>
-    private async void OnCopyAnswerClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
-    {
-        if (sender is Control { DataContext: AnswerViewModel answer } && TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
-            await clipboard.SetTextAsync(answer.Answer);
-    }
-
-    /// <summary>Copies the question text for one turn, same reason as OnCopyAnswerClick.</summary>
-    private async void OnCopyQuestionClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
-    {
-        if (sender is Control { DataContext: TurnViewModel turn } && TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
-            await clipboard.SetTextAsync(turn.Question);
+        if (_closingForReal) return;
+        e.Cancel = true; if (_closing) return; _closing = true;
+        await _viewModel.UnloadModelsOnExitAsync(); _closingForReal = true; Close();
     }
 }

@@ -1,0 +1,33 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels" xmlns:c="clr-namespace:CodeAnalyzer.Research.Views.Controls" x:Class="CodeAnalyzer.Research.Views.Pages.ResearchWorkspacePage" x:DataType="vm:MainWindowViewModel">
+ <Grid RowDefinitions="Auto,*,Auto" Margin="24,12">
+  <StackPanel Spacing="8" Margin="0,0,0,12">
+   <TextBlock Text="Select a repository, prepare its indexes, then ask a question or load a benchmark." Classes="secondary" IsVisible="{Binding Chat.SelectedTurn, Converter={x:Static ObjectConverters.IsNull}}"/>
+   <TextBlock Text="{Binding Chat.SelectedSession.Name}" FontSize="18" FontWeight="SemiBold"/>
+   <TextBlock Text="{Binding ConfigurationNotice}" Foreground="{DynamicResource DirectAccent}" IsVisible="{Binding HasPendingConfiguration}" TextWrapping="Wrap"/>
+   <ComboBox ItemsSource="{Binding Chat.Turns}" SelectedItem="{Binding Chat.SelectedTurn}" PlaceholderText="Questions will appear here" AutomationProperties.Name="Select question"><ComboBox.ItemTemplate><DataTemplate x:DataType="vm:TurnViewModel"><TextBlock Text="{Binding Question}" TextTrimming="CharacterEllipsis" MaxWidth="850"/></DataTemplate></ComboBox.ItemTemplate></ComboBox>
+  </StackPanel>
+  <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+   <ContentControl Content="{Binding Chat.SelectedTurn}"><ContentControl.ContentTemplate><DataTemplate x:DataType="vm:TurnViewModel">
+    <StackPanel Spacing="16">
+     <SelectableTextBlock Text="{Binding Question}" FontSize="21" FontWeight="SemiBold"/>
+     <StackPanel IsVisible="{Binding IsLoading}" Spacing="8"><ProgressBar IsIndeterminate="True"/><TextBlock Text="{Binding ExecutionStatus}" Classes="secondary"/></StackPanel>
+     <ItemsControl ItemsSource="{Binding Answers}"><ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel><ItemsControl.ItemTemplate><DataTemplate x:DataType="vm:AnswerViewModel">
+      <Button Command="{Binding $parent[ItemsControl].((vm:TurnViewModel)DataContext).SelectMethodCommand}" CommandParameter="{Binding}" Padding="12" Margin="0,0,8,8" MinWidth="150" BorderBrush="{Binding MethodColor}"><StackPanel Spacing="6"><TextBlock Text="{Binding Letter}" Foreground="{Binding MethodColor}"/><TextBlock Text="{Binding MethodLabel}" FontWeight="SemiBold"/><TextBlock Text="{Binding RetrievalDisplay}" FontSize="21"/><TextBlock Text="{Binding ContextDisplay}" Classes="secondary"/><TextBlock Text="{Binding SelectionRole}" Classes="secondary"/><TextBlock Text="{Binding ScoreLabel}" Classes="secondary"/></StackPanel></Button>
+     </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+     <Grid ColumnDefinitions="*,Auto"><TextBlock Text="Answer comparison" FontSize="19" FontWeight="SemiBold"/><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6"><Button Content="Single" Command="{Binding SetModeCommand}" CommandParameter="Single"/><Button Content="Compare 2" Command="{Binding SetModeCommand}" CommandParameter="Compare"/><Button Content="All results" Command="{Binding SetModeCommand}" CommandParameter="All"/></StackPanel></Grid>
+     <Grid ColumnDefinitions="*,*" ColumnSpacing="12" IsVisible="{Binding IsReading}">
+      <ComboBox ItemsSource="{Binding Answers}" SelectedItem="{Binding PrimaryAnswer}" AutomationProperties.Name="Primary answer"><ComboBox.ItemTemplate><DataTemplate x:DataType="vm:AnswerViewModel"><TextBlock Text="{Binding MethodLabel}"/></DataTemplate></ComboBox.ItemTemplate></ComboBox>
+      <ComboBox Grid.Column="1" IsVisible="{Binding IsComparing}" ItemsSource="{Binding Answers}" SelectedItem="{Binding SecondaryAnswer}" AutomationProperties.Name="Comparison answer"><ComboBox.ItemTemplate><DataTemplate x:DataType="vm:AnswerViewModel"><TextBlock Text="{Binding MethodLabel}"/></DataTemplate></ComboBox.ItemTemplate></ComboBox>
+     </Grid>
+     <ItemsControl ItemsSource="{Binding VisibleAnswers}" IsVisible="{Binding IsReading}"><ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="{Binding AnswerColumns}"/></ItemsPanelTemplate></ItemsControl.ItemsPanel><ItemsControl.ItemTemplate><DataTemplate x:DataType="vm:AnswerViewModel"><c:AnswerPanel/></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+     <ItemsControl ItemsSource="{Binding Answers}" IsVisible="{Binding IsAllResults}"><ItemsControl.ItemTemplate><DataTemplate x:DataType="vm:AnswerViewModel"><Border Padding="12" Margin="0,0,0,8" Background="{DynamicResource CardBackground}" CornerRadius="6"><StackPanel Spacing="6"><TextBlock Text="{Binding MethodLabel}" FontWeight="SemiBold"/><TextBlock Text="{Binding MetricsDisplay}" TextWrapping="Wrap"/><TextBlock Text="{Binding ScoreLabel}"/><Button Content="Inspect answer" Command="{Binding $parent[ItemsControl].((vm:TurnViewModel)DataContext).SelectMethodCommand}" CommandParameter="{Binding}"/></StackPanel></Border></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+    </StackPanel>
+   </DataTemplate></ContentControl.ContentTemplate></ContentControl>
+  </ScrollViewer>
+  <StackPanel Grid.Row="2" Spacing="8" Margin="0,12,0,0">
+   <TextBlock Text="{Binding Chat.StatusText}" TextWrapping="Wrap" Foreground="{DynamicResource DirectAccent}"/>
+   <Border Background="{DynamicResource CardBackground}" CornerRadius="8" Padding="12"><Grid ColumnDefinitions="*,Auto" ColumnSpacing="12"><TextBox Text="{Binding Chat.NewMessageText}" PlaceholderText="Ask a question about this repository…" AcceptsReturn="True" MinHeight="48" MaxHeight="110" AutomationProperties.Name="Repository question"/><Button Grid.Column="1" Content="Send" Classes="primary" Command="{Binding Chat.SendCommand}" VerticalAlignment="Center"/></Grid></Border>
+   <TextBlock Text="All five methods run sequentially. Retrieval times exclude final answer generation. Context counts are words." Classes="secondary"/>
+  </StackPanel>
+ </Grid>
+</UserControl>

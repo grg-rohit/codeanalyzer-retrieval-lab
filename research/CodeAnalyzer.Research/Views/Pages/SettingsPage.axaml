@@ -1,0 +1,86 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels" xmlns:persistence="clr-namespace:CodeAnalyzer.Research.Persistence" x:Class="CodeAnalyzer.Research.Views.Pages.SettingsPage" x:DataType="vm:MainWindowViewModel">
+<ScrollViewer><StackPanel Margin="24" Spacing="12" MaxWidth="900" HorizontalAlignment="Stretch">
+<TextBlock Text="Settings" Classes="pageTitle"/><TextBlock Text="{Binding ConfigurationNotice}" Classes="secondary"/>
+<StackPanel IsEnabled="{Binding CanConfigure}">                    <TextBlock Text="Answer model" Classes="sectionTitle" />
+                    <TextBlock Text="Common final answer model for all five methods."
+                               TextWrapping="Wrap" FontSize="13" Margin="0,0,0,4" />
+                    <ComboBox SelectedIndex="{Binding ProviderIndex}" AutomationProperties.Name="Answer provider">
+                      <ComboBoxItem Content="Ollama"/><ComboBoxItem Content="Gemini"/><ComboBoxItem Content="OpenRouter"/><ComboBoxItem Content="xAI"/>
+                    </ComboBox>
+                    <ComboBox Text="{Binding AnswerModel}" IsEditable="True" ItemsSource="{Binding AnswerModelOptions}"
+                              IsVisible="{Binding IsOllamaAnswerSelected}" HorizontalAlignment="Stretch" Margin="0,6,0,0">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:OllamaModelOption">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <TextBlock Text="✓" Foreground="#4CD964" FontWeight="Bold" Width="12"
+                                               IsVisible="{Binding IsInstalled}" />
+                                    <TextBlock Text="{Binding Name}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+                    <TextBox Text="{Binding AnswerModel}" PlaceholderText="model name"
+                             IsVisible="{Binding !IsOllamaAnswerSelected}" Margin="0,6,0,0" />
+                    <TextBox Text="{Binding AnswerApiKey}" PlaceholderText="API key" PasswordChar="•"
+                             IsVisible="{Binding !IsOllamaAnswerSelected}" Margin="0,6,0,0" />
+                    <Button Content="Test Connection" Command="{Binding TestAnswerConnectionCommand}"
+                            IsEnabled="{Binding !IsTestingAnswerConnection}" Classes="ghost"
+                            IsVisible="{Binding !IsOllamaAnswerSelected}" HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <Button Content="Stop Model" Command="{Binding StopAnswerModelCommand}" Classes="ghost"
+                            IsVisible="{Binding IsOllamaAnswerSelected}" HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <TextBlock Text="{Binding AnswerConnectionStatus}" TextWrapping="Wrap" FontSize="13" />
+
+ </StackPanel>
+                    <StackPanel Spacing="6" IsVisible="{Binding IsOllamaAnswerSelected}" Margin="0,4,0,0">
+                        <StackPanel.IsVisible>
+                            <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                <Binding Path="IsOllamaAnswerSelected" />
+                                <Binding Path="IsAnswerModelInstalled" Converter="{x:Static BoolConverters.Not}" />
+                            </MultiBinding>
+                        </StackPanel.IsVisible>
+                        <Button Content="Install Model" Command="{Binding InstallAnswerModelCommand}" Classes="primary"
+                                HorizontalAlignment="Stretch" />
+                        <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsInstallingAnswerModel}" ColumnSpacing="6">
+                            <ProgressBar Grid.Column="0" Minimum="0" Maximum="100" Value="{Binding InstallProgressPercent}"
+                                         IsIndeterminate="{Binding IsInstallProgressIndeterminate}" Height="6" VerticalAlignment="Center" />
+                            <Button Grid.Column="1" Content="Cancel" Command="{Binding CancelInstallCommand}" Classes="ghost" Padding="8,4" FontSize="13" />
+                        </Grid>
+                        <TextBlock Text="{Binding InstallProgressText}" IsVisible="{Binding IsInstallingAnswerModel}"
+                                   TextWrapping="Wrap" FontSize="13" />
+                    </StackPanel>
+
+ <StackPanel IsEnabled="{Binding CanConfigure}">
+                    <TextBlock Text="Embedding model" Classes="sectionTitle" />
+                    <TextBox Text="{Binding EmbeddingModel}" />
+                    <Button Content="Stop Model" Command="{Binding StopEmbeddingModelCommand}" Classes="ghost"
+                            HorizontalAlignment="Stretch" Margin="0,4,0,0" />
+                    <TextBlock Text="{Binding StopModelStatus}" TextWrapping="Wrap" FontSize="13" />
+
+                    <TextBlock Text="Vector backend" Classes="sectionTitle" />
+                    <RadioButton Content="In-memory (exact, no extra dependency)" GroupName="VectorBackend"
+                                 IsChecked="{Binding IsInMemoryBackendSelected}" />
+                    <RadioButton Content="sqlite-vec (persistent SQLite)" GroupName="VectorBackend"
+                                 IsChecked="{Binding IsSqliteVecBackendSelected}" />
+                    <RadioButton Content="FAISS" GroupName="VectorBackend"
+                                 IsChecked="{Binding IsFaissBackendSelected}" />
+                    <RadioButton Content="LangChain (SQLite-backed)" GroupName="VectorBackend"
+                                 IsChecked="{Binding IsLangChainBackendSelected}" />
+
+                    <Border Height="1" Background="{StaticResource BorderMuted}" Margin="0,10,0,0" />
+
+</StackPanel>
+<Expander Header="Dependencies" IsExpanded="True">                    <StackPanel Spacing="6" IsEnabled="{Binding CanConfigure}">
+                        <TextBlock Text="{Binding OllamaSetupStatus}" TextWrapping="Wrap" />
+                        <Button Content="Install Ollama" Command="{Binding InstallOllamaCommand}" Classes="ghost" />
+                        <TextBlock Text="{Binding GraphifySetupStatus}" TextWrapping="Wrap" />
+                        <Button Content="Install Graphify" Command="{Binding InstallGraphifyCommand}" IsEnabled="{Binding !IsInstallingGraphify}" Classes="ghost" />
+                        <Button Content="uv installation" Command="{Binding InstallUvCommand}" Classes="ghost" />
+                        <Button Content="Recheck dependencies" Command="{Binding CheckDependenciesCommand}" IsEnabled="{Binding !IsCheckingDependencies}" Classes="ghost" />
+                        <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsInstallingGraphify}" />
+                        <TextBlock Text="{Binding DependencySetupMessage}" TextWrapping="Wrap" FontSize="13" />
+                    </StackPanel>
+
+</Expander>
+<TextBlock Text="{Binding DependencySetupMessage}" Classes="secondary"/>
+</StackPanel></ScrollViewer>
+</UserControl>

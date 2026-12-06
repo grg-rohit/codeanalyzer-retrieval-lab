@@ -1,0 +1,33 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="clr-namespace:CodeAnalyzer.Research.ViewModels" xmlns:persistence="clr-namespace:CodeAnalyzer.Research.Persistence" x:Class="CodeAnalyzer.Research.Views.Pages.StatisticsPage" x:DataType="vm:MainWindowViewModel">
+<ScrollViewer><StackPanel Margin="24" Spacing="16">
+<TextBlock Text="Statistics" Classes="pageTitle"/>
+<StackPanel Orientation="Horizontal" Spacing="16">
+<RadioButton Content="Current Chat" GroupName="StatsScope" IsChecked="{Binding Chat.IsCurrentChatStatsSelected}"/>
+<RadioButton Content="Repository" GroupName="StatsScope" IsChecked="{Binding Chat.IsRepositoryStatsSelected}"/></StackPanel>
+<TextBlock Text="{Binding Chat.SelectedSession.Repository}" Classes="secondary"/>
+<TextBlock Text="{Binding LastIndexedDisplay}" Classes="secondary"/>
+<Expander Header="Current index preparation"><StackPanel Spacing="8" Margin="12" IsVisible="{Binding Chat.IndexingStats, Converter={x:Static ObjectConverters.IsNotNull}}">
+<TextBlock Text="{Binding Chat.IndexingStats.GraphIndexingMs, StringFormat='Graph: {0} ms'}"/>
+<TextBlock Text="{Binding Chat.IndexingStats.VectorIndexingMs, StringFormat='Vector: {0} ms'}"/>
+<TextBlock Text="{Binding Chat.IndexingStats.HybridIndexingMs, StringFormat='Hybrid: {0} ms'}"/>
+<TextBlock Text="{Binding Chat.IndexingStats.GraphSymbolIndexingMs, StringFormat='Graph-symbol: {0} ms'}"/>
+<TextBlock Text="Direct requires no index. Preparation counts are available on Repository." Classes="secondary"/>
+</StackPanel></Expander>
+<TextBlock Text="Method comparison" Classes="sectionTitle"/>
+<TextBlock Text="Retrieval latency excludes final synthesis. Context is counted in words." Classes="secondary"/>
+<ItemsControl ItemsSource="{Binding Chat.AggregateStats}"><ItemsControl.ItemTemplate>
+<DataTemplate x:DataType="persistence:AggregateMethodStats"><StackPanel Spacing="8" Margin="0,0,0,24">
+<TextBlock Text="{Binding Method}" FontWeight="SemiBold" Foreground="{Binding Method, Converter={StaticResource MethodBrush}}"/>
+<Grid ColumnDefinitions="160,*" ColumnSpacing="12"><TextBlock Text="{Binding AvgLatencyMs, StringFormat='Retrieval: {0:F0} ms'}"/>
+<ProgressBar Grid.Column="1" Maximum="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).MaxStatsLatency}" Value="{Binding AvgLatencyMs}" Foreground="{Binding Method, Converter={StaticResource MethodBrush}}" Height="8"/></Grid>
+<Grid ColumnDefinitions="160,*" ColumnSpacing="12"><TextBlock Text="{Binding AvgContextTokens, StringFormat='Context: {0:F0} words'}"/>
+<ProgressBar Grid.Column="1" Maximum="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).MaxStatsWords}" Value="{Binding AvgContextTokens}" Foreground="{Binding Method, Converter={StaticResource MethodBrush}}" Height="8"/></Grid>
+<WrapPanel>
+<TextBlock Text="{Binding TurnCount, StringFormat='Questions: {0}'}" Margin="0,0,20,0"/>
+<TextBlock Text="{Binding AvgFilePrecision, Converter={StaticResource MetricValue}, StringFormat='File precision: {0}'}" Margin="0,0,20,0" ToolTip.Tip="Substring-based file overlap"/>
+<TextBlock Text="{Binding AvgFileRecall, Converter={StaticResource MetricValue}, StringFormat='File recall: {0}'}" Margin="0,0,20,0"/>
+<TextBlock Text="{Binding AvgSymbolRecall, Converter={StaticResource MetricValue}, StringFormat='Symbol recall: {0}'}" Margin="0,0,20,0" ToolTip.Tip="Expected symbol names matched in source paths"/>
+<TextBlock Text="{Binding AvgScore, Converter={StaticResource MetricValue}, StringFormat='Human score: {0}'}"/>
+</WrapPanel></StackPanel></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+</StackPanel></ScrollViewer>
+</UserControl>
