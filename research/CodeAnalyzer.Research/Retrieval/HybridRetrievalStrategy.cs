@@ -103,6 +103,7 @@ public sealed class HybridRetrievalStrategy(
         var searchedSinceEscalation = false;
         var restrictedMisses = 0;
         var failedActions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var executedSearches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var maxToolLoopSeconds = ComputeMaxToolLoopSeconds(_graphStrategy.GraphStats?.Nodes ?? 0);
         log.Add($"[RAG] Tool-loop time budget: {maxToolLoopSeconds}s (scaled from {_graphStrategy.GraphStats?.Nodes ?? 0} graph nodes).");
         var loopStopwatch = Stopwatch.StartNew();
@@ -202,7 +203,13 @@ public sealed class HybridRetrievalStrategy(
             // one dead end. Refuse to re-run an action that already failed
             // this call — short-circuit with a nudge instead of repeating
             // doomed work.
-            var actionKey = $"{action.Value.Verb}:{CleanSearchPattern(action.Value.Args)}";
+            var actionKey = $"{(allowedFiles is null ? "repository" : "restricted")}:{action.Value.Verb}:{CleanSearchPattern(action.Value.Args)}";
+            if (action.Value.Verb is "grep" or "glob" && !executedSearches.Add(actionKey))
+            {
+                stopReason = "Repeated search in the same scope; stopped to avoid adding duplicate evidence.";
+                log.Add($"[NO PROGRESS] {action.Value.Raw}. {stopReason}");
+                break;
+            }
             if (action.Value.Verb is "grep" or "glob" && failedActions.Contains(actionKey))
             {
                 const string repeatCorrection = "You already tried this exact search and it failed — repeating it won't help. Try a genuinely different pattern, read a file directly, or escalate.";
@@ -252,10 +259,10 @@ public sealed class HybridRetrievalStrategy(
         // e.g. the candidate files aren't a language Graphify's AST
         // extraction covers — so this proven Tier 1 path never goes
         // silently empty.
-        var candidateSet = new HashSet<string>(candidateFiles, StringComparer.OrdinalIgnoreCase);
+        var candidateSet = new HashSet<string>(candidateFiles.Select(NormalizePath), StringComparer.OrdinalIgnoreCase);
         var graphJsonPath = Path.Combine(_repositoryPath!, "graphify-out", "graph.json");
         var candidateChunks = GraphSymbolChunker.ChunkFromGraph(_repositoryPath!, graphJsonPath)
-            .Where(c => candidateSet.Contains(c.FilePath))
+            .Where(c => candidateSet.Contains(NormalizePath(c.FilePath)))
             .ToList();
         if (candidateChunks.Count == 0)
             candidateChunks = CodeChunker.ChunkFiles(_repositoryPath!, candidateFiles).ToList();
@@ -331,27 +338,7 @@ public sealed class HybridRetrievalStrategy(
         rounds), respond with your answer as plain text with no ACTION line.
         """;
 
-    private static (string Raw, string Verb, string Args)? ParseAction(string reply)
-    {
-        foreach (var line in reply.Split('\n'))
-        {
-            var trimmed = line.Trim();
-            if (!trimmed.StartsWith("ACTION:", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            var rest = trimmed["ACTION:".Length..].Trim();
-            var spaceIndex = rest.IndexOf(' ');
-            if (spaceIndex < 0)
-                continue;
-
-            var verb = rest[..spaceIndex].Trim().ToLowerInvariant();
-            var args = StripWrappingQuotes(rest[(spaceIndex + 1)..].Trim());
-            if (verb is "grep" or "glob" or "read" or "escalate" && args.Length > 0)
-                return (rest, verb, args);
-        }
-
-        return null;
-    }
+    private static (string Raw, string Verb, string Args)? ParseAction(string reply) => ToolActionParser.Parse(reply, true);
 
     /// <summary>
     /// Models very commonly quote their own search terms (e.g. `ACTION: grep "architecture"`,
@@ -360,10 +347,7 @@ public sealed class HybridRetrievalStrategy(
     /// pattern, which then drove spurious escalations instead of genuine "the candidates don't
     /// have it" ones. Strip one layer of symmetric wrapping quotes before using the argument.
     /// </summary>
-    private static string StripWrappingQuotes(string args) =>
-        args.Length >= 2 && ((args[0] == '"' && args[^1] == '"') || (args[0] == '\'' && args[^1] == '\''))
-            ? args[1..^1]
-            : args;
+    private static string StripWrappingQuotes(string args) => ToolActionParser.Unquote(args);
 
     /// <summary>
     /// Models also commonly format grep like a real shell command, with a leading flag
@@ -374,17 +358,7 @@ public sealed class HybridRetrievalStrategy(
     /// flag-shaped token ("-i", "--ignore-case", etc.) before the pattern, then re-applies
     /// quote-stripping to whatever's left.
     /// </summary>
-    private static string CleanSearchPattern(string args)
-    {
-        var spaceIndex = args.IndexOf(' ');
-        if (spaceIndex > 0)
-        {
-            var firstToken = args[..spaceIndex];
-            if (firstToken.Length is >= 2 and <= 15 && firstToken[0] == '-' && firstToken[1..].All(c => char.IsLetter(c) || c == '-'))
-                args = args[(spaceIndex + 1)..].TrimStart();
-        }
-        return StripWrappingQuotes(args);
-    }
+    private static string CleanSearchPattern(string args) => ToolActionParser.SearchPattern(args);
 
     private (string Observation, bool Found) ExecuteAction((string Raw, string Verb, string Args) action, HashSet<string>? allowedFiles, SortedSet<string> touchedFiles, string question)
     {

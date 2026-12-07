@@ -276,6 +276,19 @@ answers to a chosen Markdown file.
 
 ## Metrics and Interpretation
 
+Pilot follow-up: Direct and Hybrid share a narrow tool parser accepting explicit
+ACTION lines or one standalone bare/fenced command. Wrapping quotes/backticks and
+conventional leading search flags are normalized. Prose, multiple bare commands
+and shell chains are rejected; commands still dispatch to internal file tools,
+never a shell. Both loops stop repeated searches before executing them again;
+Hybrid keys this check by restricted versus repository-wide scope. This changes
+pilot exploration behavior and should be evaluated separately from earlier runs.
+Hybrid normalizes both graph candidate paths and symbol chunk paths before
+filtering, preserving symbol seeds on Windows rather than accidentally falling
+back to line chunks. Fixture checks cover bare/fenced commands, backticks,
+repetition and actual mixed-separator symbol selection. Round limits and
+final-answer prompts are unchanged.
+
 ### Observation logs
 
 All five methods now expose observation logs in the answer panel and Markdown

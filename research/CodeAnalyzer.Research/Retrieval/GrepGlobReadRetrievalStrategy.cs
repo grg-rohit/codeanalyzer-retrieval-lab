@@ -101,6 +101,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         // CONTENT. Tracked separately from touchedFiles, which a bare glob
         // hit already populates.
         var hasSeenContent = false;
+        var executedSearches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         for (var round = 0; round < MaxRounds; round++)
         {
@@ -143,6 +144,13 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
                 break;
             }
 
+            var actionKey = $"{action.Value.Verb}:{CleanSearchPattern(action.Value.Args)}";
+            if (action.Value.Verb is "grep" or "glob" && !executedSearches.Add(actionKey))
+            {
+                stopReason = "Repeated search; stopped to avoid adding duplicate evidence.";
+                log.Add($"[NO PROGRESS] {action.Value.Raw}. {stopReason}");
+                break;
+            }
             var observation = ExecuteAction(action.Value, touchedFiles, question);
             log.Add($"[EXECUTED] {action.Value.Raw}\n[OBSERVATION]\n{ObservationLog.Preview(observation)}");
             if (action.Value.Verb == "grep" && !observation.StartsWith("No matches for", StringComparison.Ordinal))
@@ -184,27 +192,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
         rounds), respond with your answer as plain text with no ACTION line.
         """;
 
-    private static (string Raw, string Verb, string Args)? ParseAction(string reply)
-    {
-        foreach (var line in reply.Split('\n'))
-        {
-            var trimmed = line.Trim();
-            if (!trimmed.StartsWith("ACTION:", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            var rest = trimmed["ACTION:".Length..].Trim();
-            var spaceIndex = rest.IndexOf(' ');
-            if (spaceIndex < 0)
-                continue;
-
-            var verb = rest[..spaceIndex].Trim().ToLowerInvariant();
-            var args = StripWrappingQuotes(rest[(spaceIndex + 1)..].Trim());
-            if (verb is "grep" or "glob" or "read" && args.Length > 0)
-                return (rest, verb, args);
-        }
-
-        return null;
-    }
+    private static (string Raw, string Verb, string Args)? ParseAction(string reply) => ToolActionParser.Parse(reply, false);
 
     /// <summary>
     /// Models very commonly quote their own search terms (e.g. `ACTION: grep "architecture"`,
@@ -213,10 +201,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
     /// because the literal quote characters were part of the pattern. Strip one layer of symmetric
     /// wrapping quotes before using the argument.
     /// </summary>
-    private static string StripWrappingQuotes(string args) =>
-        args.Length >= 2 && ((args[0] == '"' && args[^1] == '"') || (args[0] == '\'' && args[^1] == '\''))
-            ? args[1..^1]
-            : args;
+    private static string StripWrappingQuotes(string args) => ToolActionParser.Unquote(args);
 
     /// <summary>
     /// Models also commonly format grep like a real shell command, with a leading flag
@@ -226,17 +211,7 @@ public sealed class GrepGlobReadRetrievalStrategy(ILLMProvider chatProvider, str
     /// leading flag-shaped token ("-i", "--ignore-case", etc.) before the pattern, then
     /// re-applies quote-stripping to whatever's left.
     /// </summary>
-    private static string CleanSearchPattern(string args)
-    {
-        var spaceIndex = args.IndexOf(' ');
-        if (spaceIndex > 0)
-        {
-            var firstToken = args[..spaceIndex];
-            if (firstToken.Length is >= 2 and <= 15 && firstToken[0] == '-' && firstToken[1..].All(c => char.IsLetter(c) || c == '-'))
-                args = args[(spaceIndex + 1)..].TrimStart();
-        }
-        return StripWrappingQuotes(args);
-    }
+    private static string CleanSearchPattern(string args) => ToolActionParser.SearchPattern(args);
 
     private string ExecuteAction((string Raw, string Verb, string Args) action, SortedSet<string> touchedFiles, string question)
     {

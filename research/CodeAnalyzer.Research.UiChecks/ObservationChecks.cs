@@ -8,6 +8,12 @@ internal static class ObservationChecks
 {
     public static async Task Run()
     {
+        Check(ToolActionParser.Parse("grep 'access_token'", false)?.Verb == "grep", "Bare single tool command accepted");
+        Check(ToolActionParser.Parse("```text\nread app/service.py 1 40\n```", false)?.Verb == "read", "Fenced single tool command accepted");
+        Check(ToolActionParser.Parse("I suggest grep login", false) is null &&
+              ToolActionParser.Parse("grep login\ngrep user", false) is null &&
+              ToolActionParser.Parse("grep login && del file", false) is null, "Prose, multiple commands and shell chains rejected");
+        Check(ToolActionParser.SearchPattern("-i `auth`") == "auth", "Backticks and conventional flags normalized");
         var fixture = Path.GetFullPath("artifacts/observation-fixture");
         Directory.CreateDirectory(fixture);
         await File.WriteAllTextAsync(Path.Combine(fixture, "sample.py"), "def login():\n    return True\n");
@@ -17,12 +23,29 @@ internal static class ObservationChecks
         var context = await direct.RetrieveContextAsync("Explain login");
         Check(context.Contains("def login") && direct.GetExecutionLog().Any(x => x.Contains("[EXECUTED]")), "Direct logs real read observations");
         Check(direct.GetExecutionLog().Any(x => x.Contains("[STOP]")), "Direct records stop reason");
+        var repeated = new GrepGlobReadRetrievalStrategy(new RepeatProvider(), "fixture");
+        await repeated.IndexRepositoryAsync(fixture);
+        await repeated.RetrieveContextAsync("Explain login");
+        Check(repeated.GetExecutionLog().Count(x => x.StartsWith("[EXECUTED]")) == 1 &&
+              repeated.GetExecutionLog().Any(x => x.StartsWith("[NO PROGRESS]")), "Repeated successful search executes once");
         await direct.RetrieveContextAsync("Second question");
         Check(!direct.GetExecutionLog().Any(x => x.Contains("[EXECUTED]")), "Logs reset between questions");
         Check(direct.GetExecutionLog().Any(x => x.Contains("[CORRECTION]")), "No-action corrections are observable");
         Check(ObservationLog.Preview(new string('x', 4000)).Contains("truncated"), "Large observation previews are bounded");
 
         using var http = new HttpClient(new EmbeddingHandler());
+        Directory.CreateDirectory(Path.Combine(fixture, "app"));
+        await File.WriteAllTextAsync(Path.Combine(fixture, "app", "sample.py"), "def login():\n    return True\n");
+        Directory.CreateDirectory(Path.Combine(fixture, "graphify-out"));
+        await File.WriteAllTextAsync(Path.Combine(fixture, "graphify-out", "graph.json"),
+            "{\"nodes\":[{\"id\":\"login\",\"label\":\"login()\",\"source_file\":\"app/sample.py\",\"source_location\":\"L1\",\"_callable\":true}],\"links\":[]}");
+        var hybrid = new HybridRetrievalStrategy("fixture", http, new RepeatProvider(), "fixture");
+        await hybrid.IndexRepositoryAsync(fixture);
+        var score = typeof(HybridRetrievalStrategy).GetMethod("ScoreCandidateFilesAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var seedTask = (Task<(IReadOnlyList<string> Files, string Context)>)score.Invoke(hybrid,
+            new object[] { new[] { Path.Combine("app", "sample.py") }, "login", CancellationToken.None })!;
+        var seed = await seedTask;
+        Check(seed.Context.Contains("def login") && hybrid.GetExecutionLog().Any(x => x.Contains("symbol=login()")), "Hybrid retains symbol chunks across native/graph path separators");
         using var index = new InMemoryVectorIndex();
         await index.AddAsync([(new CodeChunk("sample.py", 1, 2, "def login():", "login"), new float[] { 1, 0 })]);
         using var vector = new VectorRetrievalStrategy("fixture", http, index);
@@ -72,6 +95,17 @@ internal static class ObservationChecks
         {
             await Task.CompletedTask;
             yield return _calls++ == 0 ? "ACTION: read sample.py 1 2" : "Done.";
+        }
+    }
+    private sealed class RepeatProvider : ILLMProvider
+    {
+        public Task<ProviderConnectionResult> TestConnectionAsync(CancellationToken cancellationToken = default) => Task.FromResult(ProviderConnectionResult.Ok());
+        public Task<string?> GetVersionAsync(CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
+        public Task<IReadOnlyList<string>> GetModelsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<string>>([]);
+        public async IAsyncEnumerable<string> StreamChatAsync(string model, IReadOnlyList<ChatMessage> messages, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask;
+            yield return "grep `login`";
         }
     }
 }
